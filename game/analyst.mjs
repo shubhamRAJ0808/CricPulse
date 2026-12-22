@@ -28,16 +28,21 @@ export async function model(env, system, data, timeout = 4500) {
   }
 }
 export async function abuse(env, text) {
-  const cleaned = text
-    .toLowerCase()
-    .normalize('NFKC')
-    .replace(/[\u200b-\u200d]/g, '')
-    .replace(/[0134@$!]/g, (s) => ({ 0: 'o', 1: 'i', 3: 'e', 4: 'a', '@': 'a', $: 's', '!': 'i' })[s])
-  if (
-    /\b(fu+c+k\w*|sh[i*]t\w*|idiots?|stupid|assholes?|bitch\w*|bastards?|morons?|dickhead\w*|losers?|dumbass|ch[u*]tiy\w*|mc|bc|madarch\w*|beh[e]?nch\w*|kill (yourself|you)|kys|abuse|abusive)\b/i.test(
-      cleaned,
-    )
-  )
+  // Keep token boundaries: "class", "Pakistan", "BC Lions" and discussions
+  // about abuse are not themselves insults. Normalize common evasions locally.
+  const cleaned = text.normalize('NFKC').toLowerCase()
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[0134@$]/g, s => ({ 0: 'o', 1: 'i', 3: 'e', 4: 'a', '@': 'a', $: 's' })[s])
+    .replace(/(?<=[a-z])!(?=[a-z])/g, 'i')
+    .replace(/([a-z])\1{2,}/g, '$1$1')
+    .replace(/[._*-]+/g, '')
+    .replace(/\s+/g, ' ').trim()
+  const english = /\b(f(?:u+c+|c+)k+(?:ing|er|ers|ed)?|sh[i]+t(?:ty)?|i+d+i+o+t+s?|stupid|assholes?|b[i]+tch(?:es)?|bastards?|morons?|dickheads?|dumbass|kill (yourself|you)|kys|you(?: are)? (?:a )?loser)\b/
+  const hinglish = /\b(ch+[uo]*t+i+y+[ae]+|ch+[uo]+t+[iy]+[ae]+|ch+u+t+i+a+|m+a+d+[ae]+r+ ?ch+[ou]+d+|bh?[ae]+[hi]?e?n+ ?ch+[ou]+d+|b+c+h?o+d+|b+s+d+k+|b+h?o+s+d+i+k+[ae]?|g+a+n+d+(?:u+|oo+)|h+a+r+[a]+m+[i]+|k+a+m+[i]+n+[ae]+|m+c+|b+c+)\b/
+  const hindi = /(?:^|[^\p{L}\p{M}])(?:चू?तिया|चुतिया|मादर ?चो[डद]|बहन ?चो[डद]|भें?चो[डद]|बहेनचोद|गां?डू|हरामी|कमीना|भोसड़ीके)(?![\p{L}\p{M}])/u
+  const context = cleaned.replace(/\b(?:mc (?:donalds|stan)|bc lions|(?:the )?mc of|(?:runs|overs|thousand|[a-z0-9]*[2-9]) bc)\b/g, '')
+  if (english.test(cleaned) || hinglish.test(context) || hindi.test(cleaned) ||
+      /\b(?:f\s+u\s+c\s+k|s\s+h\s+i\s+t|bhen chod|sh+t|b+tch|f+k|f+u+k+)\b/.test(cleaned))
     return true
   const reply = await model(
     env,

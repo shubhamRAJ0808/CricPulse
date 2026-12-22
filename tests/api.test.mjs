@@ -70,6 +70,8 @@ test('API, auth, role enforcement, lock, rates, score and durable replay', async
       points(next.bucket, b.overRuns),
     )
     await call(prefix + 'chat', { text: 'you idiot' }, token, 422)
+    for (const text of ['चूतिया', 'behenchod', 'f.u.c.k you'])
+      await call(prefix + 'chat', { text }, token, 422)
     for (let i = 0; i < 5; i++) await call(prefix + 'chat', { text: 'hello ' + i }, token)
     await call(prefix + 'chat', { text: 'too fast' }, token, 429)
     assert.match((await call(prefix + 'ask', { question: 'Who is the top scorer?' })).answer, /off/)
