@@ -68,5 +68,8 @@ test('30,000 saved balls, concurrent live play, slow reader, reconnect and no cu
   const { balls } = await response.json()
   assert.equal(balls.length, 303)
   assert.ok(balls.every((ball, i) => ball.seq === i + 29701))
+  const sync = await fetch(app.url + '/api/matches/demo/sync?since=29700').then(r => r.json())
+  assert.deepEqual(sync.balls, balls)
+  assert.equal(sync.seq, 30003)
   assert.equal(app.DB.raw.prepare('SELECT count(*) AS n FROM deliveries').get().n, 30003)
 })

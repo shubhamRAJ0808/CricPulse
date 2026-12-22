@@ -200,12 +200,14 @@ export async function start(options = {}) {
       const b = await tick(env, defer)
       if (b.seq > latest) {
         const batches = b.seq === latest + 1 ? [[b]] : pages(DB, latest, b.seq)
-        for await (const batch of batches) for (const x of batch) {
-          latest = x.seq
-          broadcast(event(x), x.seq)
-          if (x.wicket) defer(notify(x))
-          if (x.ended || x.endOver)
-            broadcast(JSON.stringify({ type: 'leaderboard', leaderboard: await ranks(DB) }))
+        for await (const batch of batches) {
+          for (const x of batch) {
+            latest = x.seq
+            broadcast(event(x), x.seq)
+            if (x.wicket) defer(notify(x))
+            if (x.ended || x.endOver)
+              broadcast(JSON.stringify({ type: 'leaderboard', leaderboard: await ranks(DB) }))
+          }
         }
       }
       if (!wss.clients.size) return

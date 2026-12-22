@@ -92,18 +92,22 @@ export async function* pages(db, since, through = tip(db)) {
   }
 }
 
-async function* ballJSON(db, since, through) {
+async function* ballJSON(db, since, through, metadata) {
   yield '{"balls":['
   let separator = ''
   for await (const page of pages(db, since, through)) {
     yield separator + page.map(b => JSON.stringify(b)).join(',')
     separator = ','
   }
-  yield ']}'
+  yield metadata ? '],' + JSON.stringify(metadata).slice(1) : ']}'
 }
 
-export const after = async (db, since) =>
-  (await list(db, 'SELECT data,ai FROM deliveries WHERE seq>? ORDER BY seq', since)).map(readBall)
+function ballResponse(db, since, through, metadata) {
+  return new Response(ballJSON(db, since, through, metadata), {
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  })
+}
+
 const history = async (db, g) =>
   (await list(db, 'SELECT data,ai FROM deliveries WHERE game=? ORDER BY seq', g)).map(readBall)
 export const messages = (db, since = 0) =>
@@ -297,9 +301,7 @@ export async function api(request, env, defer, peer = 'local') {
           ],
         })
       if (route === 'balls')
-        return new Response(ballJSON(db, ordinal(url.searchParams.get('since')), tip(db)), {
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        })
+        return ballResponse(db, ordinal(url.searchParams.get('since')), tip(db))
       if (route === 'chat')
         return json({ messages: await messages(db, ordinal(url.searchParams.get('since'))) })
       if (route === 'leaderboard') return json({ leaderboard: await ranks(db) })
@@ -316,12 +318,18 @@ export async function api(request, env, defer, peer = 'local') {
         const epoch = url.searchParams.get('epoch')
         const cursor = ordinal(url.searchParams.get('cursor'))
         const reset = Math.max(since, cursor) > b.seq || !!(epoch && epoch !== env.epoch)
-        const [balls, chat, reports] = await Promise.all([
-          !reset && since ? after(db, since) : history(db, b.game),
+        const [chat, reports] = await Promise.all([
           messages(db, reset ? 0 : ordinal(url.searchParams.get('chat'))),
           list(db, 'SELECT * FROM reports WHERE game=?', b.game),
         ])
-        return json({ balls, chat, reports, reset, epoch: env.epoch, seq: b.seq, now: Date.now(), model: hasModel(env) })
+        // A fresh snapshot starts just before the first delivery of this game.
+        // A reconnect can span many games, so stream the same pages as /balls.
+        const from = !since || reset
+          ? db.raw.prepare('SELECT min(seq) AS first FROM deliveries WHERE game=?').get(b.game).first - 1
+          : since
+        return ballResponse(db, from, b.seq, {
+          chat, reports, reset, epoch: env.epoch, seq: b.seq, now: Date.now(), model: hasModel(env),
+        })
       }
     }
     if (post && route === 'predictions') {
