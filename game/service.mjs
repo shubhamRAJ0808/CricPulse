@@ -218,7 +218,7 @@ export async function tick(env, defer, force = false) {
   return last
 }
 export const ordinal = (s) => (Number.isSafeInteger(+s) && +s >= 0 ? +s : 0)
-export async function api(request, env, defer) {
+export async function api(request, env, defer, peer = 'local') {
   try {
     const url = new URL(request.url),
       path = url.pathname,
@@ -236,8 +236,15 @@ export async function api(request, env, defer) {
       }
       check(body && typeof body === 'object', 'Invalid request.')
     }
-    if (post && ['/api/auth/signup', '/api/auth/login'].includes(path))
+    if (post && ['/api/auth/signup', '/api/auth/login'].includes(path)) {
+      const login = path.endsWith('/login')
+      check(env.allow(path + ':' + peer, login ? 60 : 10), 'Too many attempts. Try again in a minute.', 429)
+      if (login) {
+        const email = String(body.email || '').trim().toLowerCase().slice(0, 255)
+        check(env.allow('login:' + peer + ':' + email, 8), 'Too many login attempts. Try again in a minute.', 429)
+      }
       return await auth(db, env, path, body)
+    }
     const token = request.headers.get('Authorization')?.match(/^Bearer (.+)$/i)?.[1]
     const key = token ? await digest(token) : null
     const user = key
@@ -267,6 +274,9 @@ export async function api(request, env, defer) {
       check(user.role === 'admin', 'Admin only.', 403)
       return json({ ball: await tick(env, defer, true) })
     }
+    if (post && route === 'ask')
+      check(env.allow(user ? 'ask:user:' + user.id : 'ask:peer:' + peer, 20),
+        'Too many questions. Try again in a minute.', 429)
     const b = await tick(env, defer)
     if (!post) {
       if (path === '/api/matches')
@@ -336,21 +346,33 @@ export async function api(request, env, defer) {
     if (post && route === 'chat') {
       const msg = typeof body.text === 'string' ? body.text.trim() : ''
       check(msg && msg.length <= 280, 'Use 1–280 characters.')
-      check(!(await abuse(env, msg)), 'Keep it friendly. Please rephrase that message.', 422)
-      const now = Date.now()
-      const res = await sql(
-        db,
-        'INSERT INTO chat(uid,message,at) SELECT ?,?,? WHERE (SELECT count(*) FROM chat WHERE uid=? AND at>?)<5',
-        user.id,
-        msg,
-        now,
-        user.id,
-        now - 10000,
-      ).run()
-      check(res.meta.changes, 'Five messages in ten seconds. Take a short break.', 429)
-      return json({
-        message: { id: res.meta.last_row_id, name: user.name, uid: user.id, text: msg, at: now },
-      })
+      const warning = 'Five messages in ten seconds. Take a short break.'
+      // Reserve in-flight slots synchronously. Keep the conditional INSERT as
+      // the final authority even if other writers commit during moderation.
+      const pending = env.moderating
+      const active = pending.get(user.id) || 0
+      const recent = db.raw.prepare('SELECT count(*) AS n FROM chat WHERE uid=? AND at>?')
+        .get(user.id, Date.now() - 10000).n
+      check(active + recent < 5, warning, 429)
+      check(env.allow('chat:' + user.id, 40), 'Too many chat attempts. Please pause.', 429)
+      pending.set(user.id, active + 1)
+      try {
+        check(!(await abuse(env, msg)), 'Keep it friendly. Please rephrase that message.', 422)
+        const now = Date.now()
+        const res = await sql(
+          db,
+          'INSERT INTO chat(uid,message,at) SELECT ?,?,? WHERE (SELECT count(*) FROM chat WHERE uid=? AND at>?)<5',
+          user.id, msg, now, user.id, now - 10000,
+        ).run()
+        check(res.meta.changes, warning, 429)
+        return json({
+          message: { id: res.meta.last_row_id, name: user.name, uid: user.id, text: msg, at: now },
+        })
+      } finally {
+        const left = pending.get(user.id) - 1
+        if (left) pending.set(user.id, left)
+        else pending.delete(user.id)
+      }
     }
     if (post && route === 'ask') {
       const q = body.question
