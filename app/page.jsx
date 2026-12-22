@@ -207,7 +207,7 @@ export default function App() {
     [notice, say] = useState(''),
     [picks, setPicks] = useState([])
   const timeout = useRef(null)
-  const show = (title, v) => setDialog({ title, v })
+  const show = (title, v) => setDialog({ title, v, revision: live.revision })
   const close = () => setDialog({})
   function toast(s) {
     clearTimeout(timeout.current)
@@ -253,7 +253,10 @@ export default function App() {
   useEffect(() => {
     refresh()
   }, [user, b?.game, b?.innings, b?.over, b?.endOver, b?.ended])
-  const title = dialog.title
+  useEffect(() => {
+    setDialog(d => d.title === 'Delivery' ? {} : d)
+  }, [live.revision])
+  const title = dialog.title === 'Delivery' && dialog.revision !== live.revision ? null : dialog.title
   const navigate = (name) => {
     go(name)
     window.scrollTo({ top: 0, behavior: 'instant' })
@@ -363,7 +366,7 @@ export default function App() {
             <div className={'layout ' + (tab === 'Predictions' ? 'predPage' : '')}>
               <div className="left">
                 {tab === 'Match Centre' ? (
-                  <MatchBody key={b.game} balls={balls} show={show} reports={reports} />
+                  <MatchBody key={live.revision + ':' + b.game} balls={balls} show={show} reports={reports} />
                 ) : tab === 'Predictions' ? (
                   <History picks={picks} user={user} show={show} />
                 ) : (

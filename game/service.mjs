@@ -313,12 +313,15 @@ export async function api(request, env, defer, peer = 'local') {
         })
       if (route === 'sync') {
         const since = ordinal(url.searchParams.get('since'))
+        const epoch = url.searchParams.get('epoch')
+        const cursor = ordinal(url.searchParams.get('cursor'))
+        const reset = Math.max(since, cursor) > b.seq || !!(epoch && epoch !== env.epoch)
         const [balls, chat, reports] = await Promise.all([
-          since ? after(db, since) : history(db, b.game),
-          messages(db, ordinal(url.searchParams.get('chat'))),
+          !reset && since ? after(db, since) : history(db, b.game),
+          messages(db, reset ? 0 : ordinal(url.searchParams.get('chat'))),
           list(db, 'SELECT * FROM reports WHERE game=?', b.game),
         ])
-        return json({ balls, chat, reports, now: Date.now(), model: hasModel(env) })
+        return json({ balls, chat, reports, reset, epoch: env.epoch, seq: b.seq, now: Date.now(), model: hasModel(env) })
       }
     }
     if (post && route === 'predictions') {

@@ -18,6 +18,8 @@ export async function start(options = {}) {
   DB.raw.exec(
     'CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, data TEXT); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT)',
   )
+  DB.raw.prepare("INSERT OR IGNORE INTO settings VALUES('epoch',?)").run(crypto.randomUUID())
+  env.epoch = DB.raw.prepare("SELECT data FROM settings WHERE key='epoch'").get().data
   const setting = DB.raw.prepare("SELECT data FROM settings WHERE key='vapid'").get()
   const keys = setting ? JSON.parse(setting.data) : webpush.generateVAPIDKeys()
   if (!setting) DB.raw.prepare("INSERT INTO settings VALUES('vapid',?)").run(JSON.stringify(keys))
