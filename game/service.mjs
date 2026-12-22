@@ -75,6 +75,33 @@ export const readBall = (r) => ({
   ...JSON.parse(r.data),
   ...(r.ai ? { commentary: r.ai, generated: true } : {}),
 })
+export function tip(db) {
+  return db.raw.prepare('SELECT max(seq) AS seq FROM deliveries').get().seq || 0
+}
+
+// A fixed inclusive upper bound separates the snapshot from later broadcasts.
+export async function* pages(db, since, through = tip(db)) {
+  while (since < through) {
+    const rows = await list(db,
+      'SELECT seq,data,ai FROM deliveries WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128',
+      since, through)
+    if (!rows.length) return
+    since = rows.at(-1).seq
+    yield rows.map(readBall)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+async function* ballJSON(db, since, through) {
+  yield '{"balls":['
+  let separator = ''
+  for await (const page of pages(db, since, through)) {
+    yield separator + page.map(b => JSON.stringify(b)).join(',')
+    separator = ','
+  }
+  yield ']}'
+}
+
 export const after = async (db, since) =>
   (await list(db, 'SELECT data,ai FROM deliveries WHERE seq>? ORDER BY seq', since)).map(readBall)
 const history = async (db, g) =>
@@ -260,7 +287,9 @@ export async function api(request, env, defer) {
           ],
         })
       if (route === 'balls')
-        return json({ balls: await after(db, ordinal(url.searchParams.get('since'))) })
+        return new Response(ballJSON(db, ordinal(url.searchParams.get('since')), tip(db)), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        })
       if (route === 'chat')
         return json({ messages: await messages(db, ordinal(url.searchParams.get('since'))) })
       if (route === 'leaderboard') return json({ leaderboard: await ranks(db) })

@@ -1,3 +1,4 @@
+import { pipeline } from 'node:stream/promises'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -5,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import webpush from 'web-push'
 import { database } from './sqlite.mjs'
-import { api, tick, after, messages, ordinal, ranks, list } from './game/service.mjs'
+import { api, tick, pages, tip, messages, ordinal, ranks, list } from './game/service.mjs'
 import { total } from './game/cricket.mjs'
 
 export async function start(options = {}) {
@@ -85,7 +86,8 @@ export async function start(options = {}) {
           defer,
         )
         res.writeHead(response.status, Object.fromEntries(response.headers))
-        return res.end(Buffer.from(await response.arrayBuffer()))
+        await pipeline(response.body, res)
+        return
       }
       if (!/^\/[a-zA-Z0-9_\-.]*$/.test(p) || p === '/.' || p === '/..') {
         res.writeHead(404)
@@ -111,6 +113,7 @@ export async function start(options = {}) {
       res.setHeader('Cache-Control', 'no-cache')
       fs.createReadStream(file).pipe(res)
     } catch (e) {
+      if (res.headersSent) return res.destroy()
       res.writeHead(400)
       res.end('Bad request')
     }
@@ -123,39 +126,65 @@ export async function start(options = {}) {
     )
   })
   const event = (b) => JSON.stringify({ type: 'ball', ...b, ballNumber: b.ball, ball: b })
-  function send(ws, data) {
-    if (ws.readyState !== 1) return
-    if (ws.bufferedAmount > 4e6) return ws.close(1013, 'Reconnect with cursor')
-    ws.send(data)
-  }
   let latest = (await tick(env, defer)).seq
   let chatId = DB.raw.prepare('SELECT max(id) AS id FROM chat').get().id || 0
-  async function connect(ws, p) {
-    ws.on('error', () => ws.terminate())
-    ws.on('message', (m) => {
-      if (m.toString() === 'ping') send(ws, '{"type":"pong"}')
-    })
-    ws.seq = ordinal(p.get('since'))
-    ws.chatId = ordinal(p.get('chat'))
-    // Queue live updates behind the database replay, then drain in process order.
-    ws.queue = []
-    for (const b of await after(DB, ws.seq)) deliver(ws, event(b), b.seq, 0)
-    for (const m of await messages(DB, ws.chatId))
-      deliver(ws, JSON.stringify({ type: 'chat', message: m }), 0, m.id)
-    for (const args of ws.queue) deliver(ws, ...args)
-    ws.queue = null
-  }
-  function deliver(ws, data, seq, id) {
+
+  // One writer per client. Awaiting ws.send's callback yields to socket backpressure.
+  async function deliver(ws, data, seq, id) {
     if ((seq && seq <= ws.seq) || (id && id <= ws.chatId)) return
-    send(ws, data)
+    if (ws.readyState !== 1) throw Error('Socket closed')
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => ws.terminate(), 30000)
+      ws.send(data, error => {
+        clearTimeout(timeout)
+        if (error) reject(error)
+        else resolve()
+      })
+    })
     if (seq) ws.seq = seq
     if (id) ws.chatId = id
   }
-  function broadcast(data, seq = 0, id = 0) {
-    for (const ws of wss.clients) {
-      if (ws.queue) ws.queue.push([data, seq, id])
-      else deliver(ws, data, seq, id)
+
+  async function drain(ws) {
+    ws.writing = true
+    while (ws.pending.length) {
+      const args = ws.pending.shift()
+      ws.bytes -= Buffer.byteLength(args[0])
+      await deliver(ws, ...args)
     }
+    ws.writing = false
+  }
+
+  function enqueue(ws, data, seq = 0, id = 0) {
+    if (ws.readyState !== 1) return
+    ws.bytes += Buffer.byteLength(data)
+    if (ws.pending.length >= 1024 || ws.bytes > 2 * 1024 * 1024)
+      return ws.close(1013, 'Reconnect with cursor')
+    ws.pending.push([data, seq, id])
+    if (!ws.writing) drain(ws).catch(() => ws.terminate())
+  }
+
+  async function connect(ws, p) {
+    ws.on('error', () => ws.terminate())
+    ws.on('message', m => {
+      if (m.toString() === 'ping') enqueue(ws, '{"type":"pong"}')
+    })
+    const through = tip(DB)
+    ws.seq = p.has('since') ? Math.min(through, ordinal(p.get('since'))) : through
+    ws.chatId = ordinal(p.get('chat'))
+    ws.pending = []
+    ws.bytes = 0
+    ws.writing = true
+    const chat = await messages(DB, ws.chatId)
+    for await (const page of pages(DB, ws.seq, through))
+      for (const b of page) await deliver(ws, event(b), b.seq, 0)
+    for (const m of chat)
+      await deliver(ws, JSON.stringify({ type: 'chat', message: m }), 0, m.id)
+    await drain(ws)
+  }
+
+  function broadcast(data, seq = 0, id = 0) {
+    for (const ws of wss.clients) enqueue(ws, data, seq, id)
   }
   let working = false,
     lastAI = 0
@@ -166,7 +195,8 @@ export async function start(options = {}) {
     try {
       const b = await tick(env, defer)
       if (b.seq > latest) {
-        for (const x of b.seq === latest + 1 ? [b] : await after(DB, latest)) {
+        const batches = b.seq === latest + 1 ? [[b]] : pages(DB, latest, b.seq)
+        for await (const batch of batches) for (const x of batch) {
           latest = x.seq
           broadcast(event(x), x.seq)
           if (x.wicket) defer(notify(x))
