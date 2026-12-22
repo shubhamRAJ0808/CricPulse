@@ -115,14 +115,15 @@ function playerAnswer(q, cards, team) {
   const name = matches[0]
   const alias = full.length ? name.toLowerCase() :
     name.toLowerCase().split(' ').find(part => words.includes(part))
-  const rest = q.replace(alias, ' ').trim().replace(/ +/g, ' ')
+  const rest = q.replace(alias, ' ').replace(/\b(australia|aus|india|ind)\b/g, ' ')
+    .trim().replace(/ +/g, ' ')
   if (team && !sides[team - 1].includes(name)) return refuse
-  const terms = new Set('how many much has have did does is what show me the for by of so far today in this match runs run score scored made make got get take taken wickets wicket bowling figures strike rate sr balls faced batting and stats now current sixes fours hit'.split(' '))
+  const terms = new Set('how many much has have did does is what show tell me please the for by of so far today in this match runs run score scored made make got get take taken wickets wicket bowling figures strike rate sr balls faced batting and stats now right current sixes fours hit bowled conceded'.split(' '))
   if (rest.split(' ').some(word => !terms.has(word)))
     return refuse
   const batter = cards.flatMap(c => c.batters).find(x => x.name === name)
   const bowler = cards.flatMap(c => c.bowlers).find(x => x.name === name)
-  if (/wicket|bowling|figures/.test(rest))
+  if (/wicket|bowling|figures|conceded|bowled/.test(rest))
     return bowler
       ? name + ' took ' + count(bowler.w, 'wicket') + ' for ' + count(bowler.r, 'run') + ' in ' + overs(bowler.n) + ' overs.'
       : refuse
@@ -167,10 +168,14 @@ export async function answer(env, question, all) {
   // unrecognized player or team must never fall through to a team statistic.
   const subject = q.replace(/\b(australia|aus|india|ind|first innings|second innings)\b/g, ' ')
     .replace(/\s+/g, ' ').trim()
-  const vocabulary = 'who what how many much is are has have did do does was were the a an and for of in by on from to at with give tell me please show explain now right this so far both teams team match innings today current currently live top highest leading leads lead most best run runs scored score scorer scores scoring total totals scorecard status hit made taken took lost fell down wickets wicket sixes six fours four boundaries extras batting bowling bat bowler batters batsmen batsman batter strike crease partnership stand rate rates required require needed need needs remaining left balls chase target win situation crr rrr last previous completed over summary summarize summarise highlights recap ball delivery pace maximums dismissal dismissals going doing got been there being needed yet added conceded bowled faced'
+  const vocabulary = 'who what how many much is are has have did do does was were the a an and for of in by on from to at with give tell me please show explain now right this so far both teams team match innings today current currently live top highest leading leads lead most best run runs scored score scorer scores scoring total totals scorecard status hit made taken took lost fell down wickets wicket sixes six fours four boundaries extras batting bowling bat bowler batters batsmen batsman batter strike crease partnership stand rate rates required require needed need needs remaining left balls chase target win situation crr rrr last previous completed over summary summarize summarise highlights recap ball delivery pace maximums dismissal dismissals going doing got been there being yet added conceded bowled faced two take lose losing out going'
   const allowed = new Set(vocabulary.split(' '))
   if (!subject || subject.split(' ').some(word => !allowed.has(word))) return refuse
-  const side = team || last.innings
+  const chasing = /need|target|requir|chase|rrr|runs (?:left|remaining)|remaining runs/.test(subject)
+  if (chasing && team === 1 && !/first innings/.test(q)) return refuse
+  const bowling = /most wickets|best bowler|top bowler|current bowler|who (?:is )?(?:currently )?bowling/.test(subject)
+  const fielding = team && !/innings/.test(q) && bowling
+  const side = fielding ? 3 - team : chasing ? last.innings : team || last.innings
   const balls = innings[side - 1]
   const { last: b, batters, bowlers, partnership, extras } = cards[side - 1]
   const score = (card, i) => teams[i] + (card.last
@@ -178,7 +183,7 @@ export async function answer(env, question, all) {
     : ' have not batted yet.')
   const both = aus && ind || /\b(both|teams|scores)\b/.test(q)
   if (both && /score|total/.test(subject)) return cards.map(score).join(' ')
-  if (/wickets (taken|did)|took .*wickets/.test(subject) && team && !/most/.test(subject)) {
+  if (/wickets/.test(subject) && /\b(take|taken|took)\b/.test(subject) && team && !/most/.test(subject)) {
     const opponent = cards[2 - team].last
     return opponent ? teams[team - 1] + ' took ' + count(opponent.wickets, 'wicket') + '.' : refuse
   }
@@ -195,7 +200,7 @@ export async function answer(env, question, all) {
   const facts = {
     top: () => leaders(batting, 'r', 'runs'),
     wickets: () => name + ' have lost ' + b.wickets + ' wickets.',
-    bowler: () => leaders(team ? cards[2 - team].bowlers : bowlers, 'w', 'wicket'),
+    bowler: () => leaders(scoped ? bowlers : cards.flatMap(c => c.bowlers), 'w', 'wicket'),
     batters: () => active ? 'At the crease: ' + b.pair.map(id => sides[side - 1][id]).join(' and ') + '.' : refuse,
     bowling: () => active && !b.endOver ? b.bow + ' is bowling.' :
       'No over in progress. Last bowler: ' + b.bow + '.',
@@ -219,17 +224,19 @@ export async function answer(env, question, all) {
   }
   if (/on strike/.test(subject)) return active ? sides[side - 1][b.pair[0]] + ' is on strike.' : refuse
   if (/strike rate/.test(subject)) return refuse
+  if (/(?:last|previous) (?:completed )?over/.test(subject)) return facts.over()
+  if (/who (?:is )?(?:currently )?bowling|current bowler/.test(subject) && !active && !b.ended)
+    return refuse
   if (/(most|highest|leading|who.*hit)/.test(subject)) {
     if (/sixes/.test(subject) && /fours/.test(subject))
       return 'Sixes: ' + leaders(batting, 'six', 'six') + ' Fours: ' + leaders(batting, 'four', 'four')
     if (/sixes/.test(subject)) return leaders(batting, 'six', 'six')
     if (/fours/.test(subject)) return leaders(batting, 'four', 'four')
   }
-  if (/current.*required|crr.*rrr/.test(subject)) return facts.rate() + ' ' + facts.chase()
+  if (/current|crr/.test(subject) && /required|rrr/.test(subject)) return facts.rate() + ' ' + facts.chase()
   const rules = [
-    ['over', /(last|previous) (completed )?over/],
     ['last', /last (ball|delivery)/],
-    ['top', /(?:top|highest|leading) (?:run )?scorer|most runs|who (?:has )?scored (?:the )?most/],
+    ['top', /(?:top|highest|leading) (?:run )?scorer|most runs|who (?:has )?scored (?:the )?most|leads with the bat/],
     ['bowler', /most wickets|best bowler|top bowler/],
     ['bowling', /current bowler|who (?:is )?(?:currently )?bowling/],
     ['batters', /current (batters|batsmen)|at the crease|who (?:is |are )?(?:currently )?batting/],

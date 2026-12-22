@@ -29,6 +29,15 @@ for (const [question, expected, data = balls] of [
   ['Current run rate?', /17\.25/],
   ['Required run rate?', /1\.01/, chase],
   ['Last completed over?', /Over 1 brought 22 runs and 0 wickets/],
+  ['How many runs does Australia need to win?', no, chase],
+  ['How many wickets did India take?', /India took 1 wicket/, chase],
+  ['How many wickets did India lose?', /India have lost 0 wickets/, chase],
+  ['Who is bowling for India?', /Arshdeep Singh is bowling/],
+  ['Who took the most wickets for India?', /Arshdeep Singh with 1 wicket/],
+  ['How many runs did Head score for Australia?', /Travis Head scored 11/],
+  ['Required and current run rates?', /24.00.*1.01/, chase],
+  ['Target for India?', /Target: 24/, chase.slice(0, -1)],
+  ['Who leads with the bat?', /Travis Head/],
   ['What is the target?', /Target: 24/, chase],
   ['How many runs left?', /need 20 runs from 119 balls/, chase],
   ['Match highlights', /Australia:.*India:/, chase],
@@ -60,6 +69,8 @@ test('deterministic questions bypass the provider, unsupported model choices fai
   assert.match(await answer(env, 'Top scorer?', balls), /Travis Head/)
   assert.match(await answer(env, 'What is Smith scoring?', balls), no)
   assert.equal(provider.mock.callCount(), 0)
-  assert.match(await answer(env, 'Who leads with the bat?', balls), no)
+  assert.match(await answer(env, 'Who has the batting lead?', balls), no)
   assert.equal(provider.mock.callCount(), 1)
+  provider.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: 'top' } }] }))
+  assert.match(await answer(env, 'Who has the batting lead?', balls), /Travis Head/)
 })
