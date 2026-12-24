@@ -1,0 +1,30 @@
+# Standalone hosted-provider configuration. The default compose.yaml runs Ollama.
+services:
+  match:
+    build: .
+    ports:
+      - "127.0.0.1:${PORT:-3000}:${PORT:-3000}"
+    volumes:
+      - match-data:/data
+    environment:
+      PORT: ${PORT:-3000}
+      DB_FILE: /data/cricpulse.sqlite
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      PUSH_CONTACT: ${PUSH_CONTACT:-}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      LLM_API_KEY: ${LLM_API_KEY:?Set LLM_API_KEY in the runtime environment}
+      LLM_URL: https://api.groq.com/openai/v1/chat/completions
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-20b}
+      LLM_COMMENTARY_MODE: ${LLM_COMMENTARY_MODE:-templates}
+      LLM_DAILY_LIMIT: ${LLM_DAILY_LIMIT:-85}
+      LLM_REQUESTS_PER_MINUTE: ${LLM_REQUESTS_PER_MINUTE:-5}
+      LLM_TOKENS_PER_MINUTE: ${LLM_TOKENS_PER_MINUTE:-8000}
+      LLM_CONCURRENCY: ${LLM_CONCURRENCY:-2}
+      LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-8000}
+      LLM_COMMENTARY_LIMIT: ${LLM_COMMENTARY_LIMIT:-18}
+      LLM_ASK_LIMIT: ${LLM_ASK_LIMIT:-30}
+      LLM_MODERATION_LIMIT: ${LLM_MODERATION_LIMIT:-25}
+      LLM_SUMMARY_LIMIT: ${LLM_SUMMARY_LIMIT:-12}
+volumes:
+  match-data:

@@ -1,18 +1,34 @@
 import { pipeline } from 'node:stream/promises'
 import http from 'node:http'
+import { isIP } from 'node:net'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import webpush from 'web-push'
 import { database } from './sqlite.mjs'
-import { api, tick, pages, tip, messages, ordinal, ranks, list } from './game/service.mjs'
+import { api, reconcileAdmin, tick, pages, tip, messages, ordinal, ranks, list } from './game/service.mjs'
 import { limiter } from './game/limits.mjs'
 import { total } from './game/cricket.mjs'
+
+// Opt in only for explicitly trusted proxy addresses. Each proxy must
+// overwrite X-Forwarded-For or append the address of its direct peer.
+function clientAddress(req, trusted) {
+  let peer = req.socket.remoteAddress
+  const chain = (req.headers['x-forwarded-for'] || '').split(',')
+  while (chain.length && trusted.has(peer)) {
+    const next = chain.pop().trim()
+    if (!isIP(next)) break
+    peer = next
+  }
+  return peer
+}
 
 export async function start(options = {}) {
   const DB = database(options.file || process.env.DB_FILE || 'cricpulse.sqlite')
   const env = { ...process.env, ...options.env, DB, allow: limiter(), moderating: new Map() }
+  await reconcileAdmin(env)
+  const trusted = new Set((env.TRUSTED_PROXY_IPS || '').split(',').map(ip => ip.trim()).filter(ip => isIP(ip)))
   const defer = (p) => Promise.resolve(p).catch((e) => console.error(e.message))
   const web = fileURLToPath(new URL('./web/', import.meta.url))
   DB.raw.exec(
@@ -87,7 +103,7 @@ export async function start(options = {}) {
           }),
           env,
           defer,
-          req.socket.remoteAddress,
+          clientAddress(req, trusted),
         )
         res.writeHead(response.status, Object.fromEntries(response.headers))
         await pipeline(response.body, res)

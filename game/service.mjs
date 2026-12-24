@@ -24,6 +24,23 @@ async function hash(password, salt) {
     ),
   )
 }
+// Reconcile persisted sessions before accepting traffic. Fan sessions and
+// administrator sessions with unchanged credentials survive a restart.
+export async function reconcileAdmin(env) {
+  const db = env.DB.raw
+  env.ADMIN_EMAIL = env.ADMIN_EMAIL?.trim().toLowerCase()
+  for (const admin of db.prepare("SELECT id,email,salt,hash FROM fans WHERE role='admin'").all()) {
+    const active = env.ADMIN_EMAIL === admin.email && env.ADMIN_PASSWORD
+    if (active && await hash(env.ADMIN_PASSWORD, admin.salt) === admin.hash) continue
+    db.prepare('DELETE FROM sessions WHERE uid=?').run(admin.id)
+    if (active) {
+      const salt = random()
+      db.prepare('UPDATE fans SET salt=?,hash=? WHERE id=?')
+        .run(salt, await hash(env.ADMIN_PASSWORD, salt), admin.id)
+    }
+  }
+}
+
 async function auth(db, env, path, body) {
   const { email: raw, password, name } = body
   const email = String(raw || '')

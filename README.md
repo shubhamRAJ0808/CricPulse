@@ -55,9 +55,17 @@ Inspect `commentarySource` on balls from `/api/matches/demo/balls?since=0` and l
 
 ## Administrator and persistence
 
-Set ADMIN_EMAIL and a long unique ADMIN_PASSWORD in server environment variables before the first login. Use an email no fan has registered. Sign in directly, then open Your account to simulate an extra delivery. User-supplied role values cannot create an administrator. There are no default administrator credentials. Sign out to revoke the current session. Tokens expire after seven days.
+Set ADMIN_EMAIL and a long unique ADMIN_PASSWORD in server environment variables before the first login. Use an email no fan has registered. Sign in directly, then open Your account to simulate an extra delivery. User-supplied role values cannot create an administrator. There are no default administrator credentials. Sign out to revoke the current session. Tokens expire after seven days. Changing or removing either administrator credential revokes previous administrator sessions when the server restarts.
 
 SQLite stores the match, chat, picks, accounts, VAPID keys and push endpoints. Keep DB_FILE on persistent storage. Set PUSH_CONTACT to a real mailto: address before production use. Never commit the database. For public production use add abuse monitoring, authentication throttling, session hardening and a retention policy. The demo retains all delivery records. Browser preferences, last known score and the session token live on the device.
+
+## Hosted Groq behind a reverse proxy
+
+Use the Dockerfile directly on managed hosts. For a reverse proxy on the same Docker host, compose.groq.yaml is a standalone alternative to the local Ollama stack. It publishes PORT on host loopback, mounts a named volume at /data, and requires LLM_API_KEY in the Compose environment. Supply secrets at runtime. Validate with docker compose -f compose.groq.yaml config --quiet to avoid printing expanded secret values. Keep the volume and Compose project name stable across restarts.
+
+Serve the application at the site root. Terminate HTTPS at the proxy and forward /api/ and /ws including the query string. Enable HTTP/1.1 Upgrade and Connection headers for /ws, allow long-lived connections and disable response buffering for streaming API requests. Use /api/health for the health check.
+
+By default, limits use the direct peer address. If a proxy fronts the app, set TRUSTED_PROXY_IPS to the exact comma-separated proxy IPs seen by Node, including any trusted intermediate proxies. Restrict origin access to those proxies and ensure each overwrites X-Forwarded-For or appends its direct peer. The server reads the chain from the right until the first untrusted address. Leaving the list empty behind a shared proxy groups anonymous users under the same request limits.
 
 ## Public deployment checklist
 
