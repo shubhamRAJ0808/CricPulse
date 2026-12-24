@@ -80,10 +80,11 @@ export function useLive() {
       missed = cursor
     setBalls(items)
     function merge(newBalls) {
-      if (newBalls.length && newBalls.at(-1).seq <= cursor && newBalls.some((x) => x.generated)) {
+      if (newBalls.length && newBalls.some((x) => x.generated)) {
         const updated = new Map(newBalls.filter((x) => x.generated).map((x) => [x.seq, x]))
-        if (items.some((x) => !x.generated && updated.has(x.seq))) {
+        if (items.some((x) => updated.has(x.seq) && x.commentary !== updated.get(x.seq).commentary)) {
           items = items.map((x) => updated.get(x.seq) || x)
+          store('score', { balls: items, epoch })
           setBalls(items)
         }
       }
@@ -152,15 +153,16 @@ export function useLive() {
           merge([msg.ball])
           setStatus('Live')
         }
-        if (msg.type === 'ball' && msg.ball.ended)
-          setTimeout(() => {
-            if (valid()) sync()
-          }, 3200)
+        if (msg.type === 'report' && msg.report.game === items.at(-1)?.game) {
+          setReports(rows => [...rows.filter(r => r.game === msg.report.game &&
+            r.innings !== msg.report.innings), msg.report])
+        }
         if (msg.type === 'chat') addChat([msg.message])
         if (msg.type === 'commentary') {
           items = items.map((x) =>
-            x.seq === msg.seq ? { ...x, generated: true, commentary: msg.text } : x,
+            x.seq === msg.seq ? { ...x, generated: true, commentary: msg.text, commentarySource: msg.commentarySource } : x,
           )
+          store('score', { balls: items, epoch })
           setBalls(items)
         }
       }
@@ -201,7 +203,9 @@ export function useLive() {
         addChat(data.chat)
         setStatus('Live')
         setModel(data.model)
-        setReports(data.reports)
+        // A report may arrive over the socket while this snapshot is in flight.
+        setReports(rows => [...data.reports, ...rows.filter(r => !data.reset &&
+          r.game === items.at(-1)?.game && !data.reports.some(x => x.game === r.game && x.innings === r.innings))])
         setOffset(data.now - Date.now())
         if (!socket && Date.now() - lastTry > Math.min(attempt * 5000, 60000)) open()
       } catch {

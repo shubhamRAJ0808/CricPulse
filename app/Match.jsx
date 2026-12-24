@@ -188,6 +188,11 @@ export function Replay({ v, balls }) {
         </b>
       </div>
       <p>{b.commentary}</p>
+      <small>
+        {b.commentarySource === 'live_ai' ? 'Generated for this delivery'
+          : b.commentarySource === 'cached_ai_template' ? 'AI-assisted template'
+            : b.generated ? 'AI commentary' : 'Local commentary'}
+      </small>
       {index >= 0 && (
         <>
           <label>
@@ -449,6 +454,7 @@ function Insights({ balls, report }) {
         ))}
       </div>
       <h3>{last.ended ? 'Innings highlights' : 'Story so far'}</h3>
+      {report?.source === 'live_ai' && <small>AI-selected highlights from the scorecard</small>}
       {(report ? JSON.parse(report.summary) : highlights(balls)).map((x) => (
         <div className="row insight" key={x}>
           <Activity />
@@ -501,7 +507,7 @@ export function MatchBody({ balls, show, reports }) {
       ) : tab === 'Scorecard' ? (
         <Scorecard balls={current} show={show} />
       ) : (
-        <Insights key={n} balls={current} report={reports.find((x) => x.innings === n)} />
+        <Insights key={n} balls={current} report={reports.find((x) => x.game === b.game && x.innings === n)} />
       )}
     </section>
   )

@@ -22,7 +22,26 @@ Open http://localhost:3000 in a browser. The terminal must stay open. Press Ctrl
 The default app runs immediately with deterministic commentary, a rule-based moderation filter and scorecard Q&A. **This fallback alone does not satisfy the hackathon LLM requirement.** Choose one model setup before submitting.
 
 ### Hosted provider
-Copy env.example to .env, set LLM_API_KEY, LLM_URL and LLM_MODEL, then restart. Use a provider and model that support chat completions. The example is for a Groq-compatible endpoint. Verify your own provider's model access and quota. Never paste a secret into the frontend, repository or README. On a hosting service use its secret manager. A running demo may request roughly 30,000 commentary completions per day plus chat and questions. Set usage limits. Do not enter personal information in chat or questions. With a provider configured the server submits messages, questions and delivery facts to that provider.
+Use a server secret manager or copy env.example to .env and set `LLM_API_KEY`, `LLM_URL` and `LLM_MODEL`. The Groq defaults are `https://api.groq.com/openai/v1/chat/completions` and `openai/gpt-oss-20b`. The key belongs only in LLM_API_KEY. The app does not search for credentials or load .env.groq-test automatically. To explicitly opt into a running test with that file, use `node --env-file=.env.groq-test server.mjs`. This starts background AI work and spends quota. Keep test and production secrets outside version control and Docker build contexts.
+
+The hosted provider receives selected chat messages, unmatched questions, commentary inputs and summary facts. Avoid personal information. Common English and Romanized Hinglish questions use scorecard rules first. Try "Head ne kitne runs banaye?" or "Pichle over mein kya hua?". A model can classify other supported phrasings. Only server code calculates answers from the current match in SQLite. Unverified questions are refused. Local abuse checks run before optional moderation. If the provider fails or runs out of quota, only local checks apply.
+
+For completed live innings, the model selects and orders one verified sentence each about batting, bowling and the highest-scoring over. Only exact matches are accepted. The server stores the three lines and their source and sends a report event for the corresponding game and innings. Invalid responses use scorecard highlights.
+
+### Quota and persistence
+
+Keep DB_FILE on persistent storage. All features and providers using this SQLite file share a **hard ceiling of 85 attempts per rolling 24 hours**. By default, Ask Pulse gets 30, moderation 25, innings summaries 12 and commentary 18. The first three ceilings scale down proportionally with LLM_DAILY_LIMIT and can be lowered separately. Commentary is limited to the remainder and its own configured ceiling. Separate databases and calls outside the app are outside this budget.
+
+The defaults in env.example allow five attempts per rolling minute, 8,000 estimated tokens per minute, two concurrent calls and an eight-second timeout. The estimate charges request bytes plus output and framing allowances. The server reserves attempts before sending, including failures and timeouts. Concurrent duplicates share a request. No automatic retry loop runs. Rate-limit exhaustion and Retry-After pause requests across restarts. Inspect usage without viewing prompts or credentials with this SQLite query.
+
+    SELECT feature, count(*) AS attempts FROM ai_attempts
+    WHERE at > (unixepoch('now') - 86400) * 1000 GROUP BY feature;
+
+### Commentary modes and judging
+
+Each live ball immediately gets a local line or a previously validated template. Historical bootstrap and multi-ball catch-up skip generation. In default `LLM_COMMENTARY_MODE=templates`, the server asks for up to four variants per outcome when fewer than three are available, at most once per outcome per hour. Only provider responses matching a strict grammar enter ai_templates. The server substitutes the real batter, bowler and result. Templates remain usable after restart.
+
+With `LLM_COMMENTARY_MODE=fresh`, each new live ball is eligible for a separate request. A valid, distinct response can replace the initial line asynchronously. The same quotas, validation and timeouts apply. **A requirement for a fresh LLM completion on every ball remains unmet in continuous play.** At one delivery every 2.9 seconds, a full day would need roughly 30,000 commentary calls. A larger provider plan alone does not remove the application ceiling.
 
 ### Local model via Docker Compose
 If Docker with Compose is installed, stop any local copy using port 3000 and run
@@ -32,7 +51,7 @@ If Docker with Compose is installed, stop any local copy using port 3000 and run
 The first launch pulls an Ollama model. Allow memory, disk, network and time for the model. The app uses a separate named data volume. To stop, run docker compose down. A slow or unavailable model falls back to local answers. The Compose configuration is supplied for convenience and needs validation on a Docker-capable machine.
 
 ### Verify the connection
-Check provider logs, then inspect /api/matches/demo/balls?since=0 after several live deliveries. Look for generated=true on a delivery, indicating that a provider response passed validation. Initial history is bootstrapped with local lines. New deliveries are broadcast first. Valid model updates follow as commentary events. If the model is unavailable, the question is unsupported or a generated line fails checks, the app uses verified facts, a fallback line or a refusal. A configured key alone does not demonstrate successful model activity.
+Inspect `commentarySource` on balls from `/api/matches/demo/balls?since=0` and late WebSocket commentary events. `local_fallback` is deterministic, `cached_ai_template` uses a reusable provider template, and `live_ai` is a validated delivery-specific completion. The legacy generated flag covers both AI sources. A cache hit does not prove a new request. Run `npm test` for offline provider simulations.
 
 ## Administrator and persistence
 
