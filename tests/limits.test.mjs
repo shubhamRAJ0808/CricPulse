@@ -51,7 +51,7 @@ test('auth and Ask limits ignore forwarded IPs and separate users and routes', a
   const statuses = (await Promise.all(Array.from({ length: 8 }, chat))).map(r => r.status).sort()
   assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429, 429, 429])
   assert.equal((await chat()).status, 429)
-  assert.equal(moderated, 5)
+  assert.equal(moderated, 1) // identical concurrent messages share one check
   app.DB.raw.exec('UPDATE chat SET at=at-10001')
   assert.equal((await chat()).status, 200)
 })

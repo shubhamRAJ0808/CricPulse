@@ -7,6 +7,10 @@ export function database(filename) {
   if (!raw.prepare("SELECT name FROM sqlite_master WHERE name='deliveries'").get()) {
     raw.exec('BEGIN;' + readFileSync(new URL('./schema.sql', import.meta.url), 'utf8') + ';COMMIT;')
   }
+  if (!raw.prepare('PRAGMA table_info(reports)').all().some(col => col.name === 'source'))
+    raw.exec("ALTER TABLE reports ADD COLUMN source TEXT")
+  // Idempotent on both new installations and databases from Phase 1.
+  raw.exec(readFileSync(new URL('./ai.sql', import.meta.url), 'utf8'))
   return {
     raw,
     prepare(query) {

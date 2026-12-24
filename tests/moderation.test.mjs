@@ -1,3 +1,4 @@
+import { database } from '../sqlite.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { abuse } from '../game/analyst.mjs'
@@ -23,7 +24,9 @@ for (const [messages, blocked] of [[abusive, true], [friendly, false]])
     })
 test('moderation falls back safely when the provider is unavailable', async t => {
   const mock = t.mock.method(global, 'fetch', async () => { throw Error('offline') })
-  assert.equal(await abuse({ LLM_LOCAL: true }, 'Shandaar shot'), false)
+  const DB = database(':memory:')
+  t.after(() => DB.raw.close())
+  assert.equal(await abuse({ LLM_LOCAL: true, DB }, 'Shandaar shot'), false)
   assert.equal(await abuse({ LLM_LOCAL: true }, 'तू हरामी है'), true)
   assert.equal(mock.mock.callCount(), 1)
 })

@@ -1,28 +1,38 @@
+import { generateComment } from '../game/commentary.mjs'
+import { database } from '../sqlite.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { WebSocket } from 'ws'
 import { start } from '../server.mjs'
-import { ballComment, abuse, answer, report } from '../game/analyst.mjs'
+import { abuse, answer, report } from '../game/analyst.mjs'
 import { simulate } from '../game/cricket.mjs'
 test('provider integration selects facts, filters abuse and verifies commentary', async () => {
   const original = global.fetch
-  const env = { LLM_LOCAL: '1' }
+  const env = { LLM_LOCAL: '1', DB: database(':memory:') }
   const b = simulate(null, 0, () => 0.9)
-  let response = 'Four! A boundary for Travis Head.'
+  env.DB.raw.prepare('INSERT INTO deliveries(seq,game,at,data) VALUES(1,1,0,?)').run(JSON.stringify(b))
+  let response = JSON.stringify(['{bowler} to {batter}: {outcome}!'])
   try {
     global.fetch = async () => Response.json({ choices: [{ message: { content: response } }] })
-    assert.equal(await ballComment(env, b), response)
+    await generateComment(env, b)
+    assert.equal(env.DB.raw.prepare('SELECT ai FROM deliveries').get().ai, 'Jasprit Bumrah to Travis Head: Four!')
     response = 'BLOCK'
     assert.ok(await abuse(env, 'untested message'))
     response = 'top'
     assert.match(await answer(env, 'Who leads with the bat?', [b]), /Travis Head.*4 off 1/)
-    response = '2'
-    assert.equal((await report(env, [b])).length, 3)
+    response = JSON.stringify(['No wickets fell.', 'Travis Head scored 4 from 1 ball.',
+      'The biggest over was over 1 with 4 runs.'])
+    const recap = await report(env, [b])
+    assert.equal(recap.source, 'live_ai')
+    assert.equal(recap.summary.length, 3)
+    assert.deepEqual(recap.summary, JSON.parse(response))
     global.fetch = async () => {
       throw Error('provider down')
     }
-    assert.equal(await ballComment(env, b), b.commentary)
+    await generateComment(env, simulate(b, 1, () => 0.2))
+    assert.equal(env.DB.raw.prepare('SELECT count(*) n FROM ai_templates').get().n, 1)
   } finally {
+    env.DB.raw.close()
     global.fetch = original
   }
 })

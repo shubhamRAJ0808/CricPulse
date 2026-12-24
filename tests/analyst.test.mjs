@@ -1,3 +1,4 @@
+import { database } from '../sqlite.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { simulate } from '../game/cricket.mjs'
@@ -14,6 +15,17 @@ const balls = fixture(rolls)
 const chase = fixture([...rolls, ...Array(112).fill(0.2), 0.9])
 const no = /can’t verify/
 for (const [question, expected, data = balls] of [
+  ['Abhi score kya hai?', /Australia are 23\/1/],
+  ['Travis Head ne kitne run banaye?', /Travis Head scored 11 off 4/],
+  ['Sabse zyada runs kisne banaye?', /Travis Head with 11 off 4/],
+  ['Bumrah ne kitne wicket liye?', /0 wickets for 22/],
+  ['Kitne wickets gire hain?', /lost 1 wicket/],
+  ['India ko jeetne ke liye kitne runs chahiye?', /need 20 runs from 119 balls/, chase],
+  ['Pichle over mein kya hua?', /Over 1 brought 22 runs/],
+  ['Kitne chauke lage?', /2 fours/],
+  ['Abhi batting kaun kar raha hai?', /Mitchell Marsh and Josh Inglis/],
+  ['Kaun jeetega?', no],
+  ['Smith ne kitne runs banaye?', no],
   ['Who is the top scorer?', /Travis Head with 11 off 4/],
   ['Who hit the most sixes?', /Travis Head with 1 six and Mitchell Marsh with 1 six/],
   ['Most fours?', /Travis Head.*Mitchell Marsh/],
@@ -65,7 +77,8 @@ for (const [question, expected, data = balls] of [
 test('deterministic questions bypass the provider, unsupported model choices fail closed', async t => {
   const provider = t.mock.method(global, 'fetch', async () =>
     Response.json({ choices: [{ message: { content: 'score' } }] }))
-  const env = { LLM_LOCAL: true }
+  const env = { LLM_LOCAL: true, DB: database(':memory:') }
+  t.after(() => env.DB.raw.close())
   assert.match(await answer(env, 'Top scorer?', balls), /Travis Head/)
   assert.match(await answer(env, 'What is Smith scoring?', balls), no)
   assert.equal(provider.mock.callCount(), 0)
@@ -73,4 +86,7 @@ test('deterministic questions bypass the provider, unsupported model choices fai
   assert.equal(provider.mock.callCount(), 1)
   provider.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: 'top' } }] }))
   assert.match(await answer(env, 'Who has the batting lead?', balls), /Travis Head/)
+  provider.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: 'rate' } }] }))
+  assert.match(await answer(env, 'Abhi scoring ki raftaar kya hai?', balls), /17\.25/)
+  assert.match(await answer(env, 'How fast are they scoring?', balls), /17\.25/)
 })

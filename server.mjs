@@ -190,6 +190,7 @@ export async function start(options = {}) {
   function broadcast(data, seq = 0, id = 0) {
     for (const ws of wss.clients) enqueue(ws, data, seq, id)
   }
+  env.onReport = report => broadcast(JSON.stringify({ type: 'report', report }))
   let working = false,
     lastAI = 0
   const generated = new Set()
@@ -219,11 +220,11 @@ export async function start(options = {}) {
         lastAI = Date.now()
         for (const c of await list(
           DB,
-          'SELECT seq,ai FROM deliveries WHERE seq>? AND ai IS NOT NULL',
+          "SELECT seq,ai,json_extract(data,'$.commentarySource') AS source FROM deliveries WHERE seq>? AND ai IS NOT NULL",
           latest - 10,
         )) {
           if (!generated.has(c.seq)) {
-            broadcast(JSON.stringify({ type: 'commentary', seq: c.seq, text: c.ai }))
+            broadcast(JSON.stringify({ type: 'commentary', seq: c.seq, text: c.ai, commentarySource: c.source || 'live_ai' }))
             generated.add(c.seq)
           }
         }

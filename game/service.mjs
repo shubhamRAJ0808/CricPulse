@@ -1,5 +1,7 @@
-import { simulate, period, buckets, nextPick, group, highlights } from './cricket.mjs'
-import { abuse, answer, ballComment, report, hasModel } from './analyst.mjs'
+import { simulate, period, buckets, nextPick, group } from './cricket.mjs'
+import { abuse, answer, report } from './analyst.mjs'
+import { hasModel } from './ai.mjs'
+import { cachedComment, generateComment } from './commentary.mjs'
 const sql = (db, s, ...args) => (args.length ? db.prepare(s).bind(...args) : db.prepare(s))
 export const row = (db, s, ...args) => sql(db, s, ...args).first()
 export const list = async (db, s, ...args) => (await sql(db, s, ...args).all()).results
@@ -72,6 +74,7 @@ async function auth(db, env, path, body) {
   return json({ token, user: { id: u.id, email, name: u.name, role: u.role } })
 }
 export const readBall = (r) => ({
+  commentarySource: r.ai ? 'live_ai' : 'local_fallback',
   ...JSON.parse(r.data),
   ...(r.ai ? { commentary: r.ai, generated: true } : {}),
 })
@@ -130,24 +133,20 @@ function draw(seed, seq) {
   v = Math.imul(v ^ (v >>> 15), 0x735a2d97)
   return ((v ^ (v >>> 15)) >>> 0) / 4294967296
 }
-async function enrich(env, b) {
-  if (!hasModel(env)) return
+export async function summarize(env, b) {
   const db = env.DB
-  const c = await ballComment(env, b)
-  if (c !== b.commentary) await sql(db, 'UPDATE deliveries SET ai=? WHERE seq=?', c, b.seq).run()
-  if (b.ended) {
-    const facts = await report(
-      env,
-      (await history(db, b.game)).filter((x) => x.innings === b.innings),
-    )
-    await sql(
-      db,
-      'INSERT OR REPLACE INTO reports VALUES(?,?,?)',
-      b.game,
-      b.innings,
-      JSON.stringify(facts),
-    ).run()
-  }
+  const { summary, source } = await report(
+    env,
+    (await history(db, b.game)).filter((x) => x.innings === b.innings),
+  )
+  await sql(
+    db,
+    'INSERT OR REPLACE INTO reports(game,innings,summary,source) VALUES(?,?,?,?)',
+    b.game,
+    b.innings,
+    JSON.stringify(summary), source,
+  ).run()
+  env.onReport?.({ game: b.game, innings: b.innings, summary: JSON.stringify(summary), source })
 }
 export async function tick(env, defer, force = false) {
   const db = env.DB
@@ -174,6 +173,8 @@ export async function tick(env, defer, force = false) {
     incoming.push(last)
     due += period
   }
+  const live = record && incoming.length === 1
+  const variants = live ? cachedComment(db.raw, last, readBall(record)) : 0
   const ops = []
   for (let i = 0; i < incoming.length; i += 18) {
     const pack = incoming.slice(i, i + 18)
@@ -215,7 +216,12 @@ export async function tick(env, defer, force = false) {
   }
   if (ops.length) {
     const writes = await db.batch(ops)
-    if (writes[0].meta.changes) for (const b of incoming.slice(-3)) defer(enrich(env, b).catch(() => {}))
+    if (live && writes[0].meta.changes && hasModel(env)) {
+      // Let the tick return before scheduling any network or quota work.
+      const later = fn => defer(new Promise(resolve => setImmediate(resolve)).then(() => fn(env, last)).catch(() => {}))
+      if (last.ended) later(summarize)
+      if (variants < 3 || env.LLM_COMMENTARY_MODE === 'fresh') later(generateComment)
+    }
     if (!writes[0].meta.changes)
       last = readBall(await row(db, 'SELECT data,ai FROM deliveries ORDER BY seq DESC LIMIT 1'))
   }

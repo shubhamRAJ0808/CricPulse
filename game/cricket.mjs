@@ -117,7 +117,7 @@ export function simulate(prev, at, rand = Math.random) {
       'Two more for ' + bat + '.',
       'A pair of runs added to the total.',
     ],
-    3: ['They run hard for three.'],
+    3: ['They run hard for three.', 'Three runs for ' + bat + '.'],
     4: [
       'Four! ' + bat + ' finds the boundary.',
       'A boundary for ' + bat + '. Four more!',
@@ -128,8 +128,8 @@ export function simulate(prev, at, rand = Math.random) {
       'All the way for six!',
       'Six more for ' + bat + '. What a hit!',
     ],
-    Wd: ['Wide. One extra and the ball must be bowled again.'],
-    Nb: ['No-ball. One extra and a free hit coming up.'],
+    Wd: ['Wide. One extra and the ball must be bowled again.', 'Wide from ' + bow + '.'],
+    Nb: ['No-ball. One extra.', 'No-ball from ' + bow + '.'],
   }
   const seq = (prev?.seq || 0) + 1
   return {
@@ -159,6 +159,7 @@ export function simulate(prev, at, rand = Math.random) {
     ended,
     endOver,
     overRuns: (old?.over === over ? old.overRuns : 0) + runs,
+    commentarySource: 'local_fallback',
     commentary: prose[value][seq % prose[value].length],
   }
 }
@@ -206,15 +207,26 @@ export function stats(balls) {
     last,
   }
 }
-export function highlights(balls) {
+export function highlightOptions(balls) {
   const { batters, bowlers, byOver, last } = stats(balls)
   if (!last) return []
   const high = batters.sort((a, b) => b.r - a.r)[0],
     best = bowlers.sort((a, b) => b.w - a.w || a.r - b.r)[0]
   const max = Math.max(...byOver)
+  const over = byOver.indexOf(max) + 1
+  const faced = high.n + (high.n === 1 ? ' ball' : ' balls')
+  const runs = max + (max === 1 ? ' run' : ' runs')
   return [
-    high.name + ' scored ' + high.r + ' from ' + high.n + ' balls.',
-    best.w ? best.name + ' took ' + best.w + ' for ' + best.r + '.' : 'No wickets fell.',
-    'The biggest over was over ' + (byOver.indexOf(max) + 1) + ' with ' + max + ' runs.',
+    [high.name + ' scored ' + high.r + ' from ' + faced + '.',
+      high.name + ' led the batting with ' + high.r + ' off ' + faced + '.'],
+    best.w ? [best.name + ' took ' + best.w + ' for ' + best.r + '.',
+      best.name + ' finished with figures of ' + best.w + ' for ' + best.r + '.']
+      : ['No wickets fell.', 'The batting side lost no wickets.'],
+    ['The biggest over was over ' + over + ' with ' + runs + '.',
+      'Over ' + over + ' produced ' + runs + ', the most in the innings.'],
   ]
+}
+
+export function highlights(balls) {
+  return highlightOptions(balls).map(group => group[0])
 }
