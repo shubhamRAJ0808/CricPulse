@@ -167,7 +167,8 @@ export async function summarize(env, b) {
 }
 export async function tick(env, defer, force = false) {
   const db = env.DB
-  let record = await row(db, 'SELECT data,ai FROM deliveries ORDER BY seq DESC LIMIT 1')
+  const tickStartedAt = Date.now()
+  const record = await row(db, 'SELECT data,ai FROM deliveries ORDER BY seq DESC LIMIT 1')
   let last = record ? readBall(record) : null
   const now = Date.now()
   if (last && !force && now - last.at < period) return last
@@ -180,6 +181,7 @@ export async function tick(env, defer, force = false) {
     ).run()
   const clock = await row(db, 'SELECT * FROM timeline WHERE id=1')
   const incoming = []
+  const generated = []
   // After an unobserved worker suspension, resume the clock with bounded work.
   let due = last ? last.at + period : clock.origin
   if (now - due > 250 * period) due = now - 180 * period
@@ -187,6 +189,7 @@ export async function tick(env, defer, force = false) {
   while (due <= now) {
     const roll = draw(clock.extra, (last?.seq || 0) + 1)
     last = simulate(last, due, () => roll)
+    if (env.onCommitted) generated.push(Date.now())
     incoming.push(last)
     due += period
   }
@@ -232,7 +235,14 @@ export async function tick(env, defer, force = false) {
     }
   }
   if (ops.length) {
+    const batchStartedAt = Date.now()
     const writes = await db.batch(ops)
+    if (env.onCommitted && writes[0].meta.changes) {
+      const committedAt = Date.now()
+      for (const [i, b] of incoming.entries()) {
+        env.onCommitted(b.seq, { tickStartedAt, generatedAt: generated[i], batchStartedAt, committedAt })
+      }
+    }
     if (live && writes[0].meta.changes && hasModel(env)) {
       // Let the tick return before scheduling any network or quota work.
       const later = fn => defer(new Promise(resolve => setImmediate(resolve)).then(() => fn(env, last)).catch(() => {}))
@@ -251,6 +261,8 @@ export async function api(request, env, defer, peer = 'local') {
       path = url.pathname,
       post = request.method === 'POST',
       db = env.DB
+    // A small clock sample must never advance the simulation or schedule AI.
+    if (!post && path === '/api/clock') return json({ seq: tip(db), now: Date.now() })
     if (path === '/api/health') return json({ status: 'ok' })
     let body = {}
     if (post) {

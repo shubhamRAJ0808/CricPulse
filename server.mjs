@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import webpush from 'web-push'
 import { database } from './sqlite.mjs'
-import { api, reconcileAdmin, tick, pages, tip, messages, ordinal, ranks, list } from './game/service.mjs'
+import { api, reconcileAdmin, tick, pages, tip, messages, ordinal, ranks } from './game/service.mjs'
 import { limiter } from './game/limits.mjs'
-import { total } from './game/cricket.mjs'
+import { period, total } from './game/cricket.mjs'
 
 // Opt in only for explicitly trusted proxy addresses. Each proxy must
 // overwrite X-Forwarded-For or append the address of its direct peer.
@@ -145,8 +145,12 @@ export async function start(options = {}) {
       connect(ws, url.searchParams).catch(() => ws.terminate()),
     )
   })
-  const event = (b) => JSON.stringify({ type: 'ball', ...b, ballNumber: b.ball, ball: b })
-  let latest = (await tick(env, defer)).seq
+  const event = (b, timing) => JSON.stringify({ type: 'ball', ...b, ballNumber: b.ball, ball: b, timing })
+  const first = await tick(env, defer)
+  let latest = first.seq
+  let nextAt = first.at + period
+  const timings = new Map()
+  env.onCommitted = (seq, timing) => timings.set(seq, timing)
   let chatId = DB.raw.prepare('SELECT max(id) AS id FROM chat').get().id || 0
 
   // One writer per client. Awaiting ws.send's callback yields to socket backpressure.
@@ -155,7 +159,7 @@ export async function start(options = {}) {
     if (ws.readyState !== 1) throw Error('Socket closed')
     await new Promise((resolve, reject) => {
       const timeout = setTimeout(() => ws.terminate(), 30000)
-      ws.send(data, error => {
+      ws.send(data, { binary: false }, error => {
         clearTimeout(timeout)
         if (error) reject(error)
         else resolve()
@@ -169,18 +173,18 @@ export async function start(options = {}) {
     ws.writing = true
     while (ws.pending.length) {
       const args = ws.pending.shift()
-      ws.bytes -= Buffer.byteLength(args[0])
+      ws.bytes -= args[3]
       await deliver(ws, ...args)
     }
     ws.writing = false
   }
 
-  function enqueue(ws, data, seq = 0, id = 0) {
+  function enqueue(ws, data, seq = 0, id = 0, bytes = Buffer.byteLength(data)) {
     if (ws.readyState !== 1) return
-    ws.bytes += Buffer.byteLength(data)
+    ws.bytes += bytes
     if (ws.pending.length >= 1024 || ws.bytes > 2 * 1024 * 1024)
       return ws.close(1013, 'Reconnect with cursor')
-    ws.pending.push([data, seq, id])
+    ws.pending.push([data, seq, id, bytes])
     if (!ws.writing) drain(ws).catch(() => ws.terminate())
   }
 
@@ -204,23 +208,37 @@ export async function start(options = {}) {
   }
 
   function broadcast(data, seq = 0, id = 0) {
-    for (const ws of wss.clients) enqueue(ws, data, seq, id)
+    // Share one UTF-8 encoding while preserving text frames and per-client backpressure.
+    const payload = Buffer.from(data)
+    for (const ws of wss.clients) enqueue(ws, payload, seq, id, payload.length)
   }
   env.onReport = report => broadcast(JSON.stringify({ type: 'report', report }))
-  let working = false,
-    lastAI = 0
+  const head = DB.raw.prepare('SELECT seq FROM deliveries ORDER BY seq DESC LIMIT 1')
+  const chatHead = DB.raw.prepare('SELECT max(id) AS id FROM chat')
+  const updates = DB.raw.prepare(
+    "SELECT seq,ai,json_extract(data,'$.commentarySource') AS source FROM deliveries WHERE seq>? AND ai IS NOT NULL")
   const generated = new Set()
-  const timer = setInterval(async () => {
-    if (working) return
-    working = true
+  let lastAI = 0, timer, closed = false
+  // Wake at the actual simulation deadline. Keep the old 80 ms ceiling
+  // for admin advances, chat and writes made outside this scheduler.
+  function schedule(retry = false) {
+    if (!closed) timer = setTimeout(poll, retry ? 80 : Math.max(1, Math.min(80, nextAt - Date.now())))
+  }
+  async function poll() {
+    let failed = false
     try {
-      const b = await tick(env, defer)
-      if (b.seq > latest) {
+      if (Date.now() >= nextAt || head.get().seq > latest) {
+        const b = await tick(env, defer)
+        nextAt = b.at + period
         const batches = b.seq === latest + 1 ? [[b]] : pages(DB, latest, b.seq)
         for await (const batch of batches) {
           for (const x of batch) {
             latest = x.seq
-            broadcast(event(x), x.seq)
+            // Only live broadcasts have a transmission timestamp. Cursor
+            // replay deliberately carries the original ball without a new one.
+            const timing = { ...timings.get(x.seq), broadcastAt: Date.now() }
+            timings.delete(x.seq)
+            broadcast(event(x, timing), x.seq)
             if (x.wicket) defer(notify(x))
             if (x.ended || x.endOver)
               broadcast(JSON.stringify({ type: 'leaderboard', leaderboard: await ranks(DB) }))
@@ -228,17 +246,15 @@ export async function start(options = {}) {
         }
       }
       if (!wss.clients.size) return
-      for (const m of await messages(DB, chatId)) {
-        chatId = m.id
-        broadcast(JSON.stringify({ type: 'chat', message: m }), 0, m.id)
+      if (chatHead.get().id > chatId) {
+        for (const m of await messages(DB, chatId)) {
+          chatId = m.id
+          broadcast(JSON.stringify({ type: 'chat', message: m }), 0, m.id)
+        }
       }
       if ((env.LLM_API_KEY || env.LLM_LOCAL) && Date.now() - lastAI > 400) {
         lastAI = Date.now()
-        for (const c of await list(
-          DB,
-          "SELECT seq,ai,json_extract(data,'$.commentarySource') AS source FROM deliveries WHERE seq>? AND ai IS NOT NULL",
-          latest - 10,
-        )) {
+        for (const c of updates.all(latest - 10)) {
           if (!generated.has(c.seq)) {
             broadcast(JSON.stringify({ type: 'commentary', seq: c.seq, text: c.ai, commentarySource: c.source || 'live_ai' }))
             generated.add(c.seq)
@@ -247,11 +263,13 @@ export async function start(options = {}) {
         for (const seq of generated) if (seq < latest - 10) generated.delete(seq)
       }
     } catch (e) {
+      failed = true
       console.error(e.message)
     } finally {
-      working = false
+      schedule(failed)
     }
-  }, 80)
+  }
+  schedule()
   await new Promise((resolve, reject) =>
     server
       .once('error', reject)
@@ -262,7 +280,8 @@ export async function start(options = {}) {
     DB,
     url: 'http://127.0.0.1:' + server.address().port,
     close: async () => {
-      clearInterval(timer)
+      closed = true
+      clearTimeout(timer)
       for (const ws of wss.clients) ws.terminate()
       wss.close()
       await new Promise((r) => server.close(r))

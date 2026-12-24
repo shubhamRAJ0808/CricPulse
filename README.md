@@ -78,6 +78,16 @@ Use **one always-on Node.js 24 process** behind HTTPS that supports HTTP Upgrade
 - Run the public load test below using your own deployment and synchronized clocks. Check missed-ball replay. Test on a phone. Keep the server awake throughout judging.
 - Submit your public URL and repository through the competition portal yourself. A private preview link is unsuitable for automated testing.
 
+## Delivery performance checks
+
+Run `node tests/perf-local.mjs` for 50 and 100 loopback clients on a separate event loop from the server. Each run has four scheduled deliveries and an isolated, seeded SQLite file. The worker replaces provider traffic with a 3.3-second asynchronous mock so three deliveries overlap AI work. It measures every message from the original scheduled time through receipt before JSON parsing, checks identical frames and sequence continuity, and fails on any latency of 1000 ms or more.
+
+Run `node tests/verify-stream.mjs` for a local rehearsal. Only after the instrumented version has been deployed and remote testing authorized, run `node tests/verify-stream.mjs https://YOUR-HOST`. This retains clients through stages of 5, 10, 25 and 50. Each stage observes at least four rounds. It uses read-only /api/health, /api/clock and /ws, without asking for chat history or issuing AI requests. Server simulation proceeds normally. A failed or uncertain stage stops further increases. A nonzero exit means the full test did not pass.
+
+The source of truth for latency is the original ball.at. Live frames add timing.tickStartedAt, generatedAt, batchStartedAt, committedAt and broadcastAt in Unix milliseconds. The last is sampled before serialization and socket enqueue. Replay keeps the original schedule and omits live timing. The probe includes all received delivery latencies, including cursor catch-up during joins. It reports server work per unique delivery and post-broadcast elapsed time per receipt. Post-broadcast delay includes serialization, socket queues, the proxy, transport and client scheduling. It cannot isolate pure network transit or browser paint.
+
+GET /api/clock returns the committed sequence and server wall clock without advancing play. The probe intersects server-minus-client offset intervals from request start and response end, allowing two milliseconds for clock resolution. Its midpoint yields latency estimates. A pass requires a stable clock, complete timing, consistent payloads, continuous sequences and an upper latency bound strictly below 1000 ms. Results assume stable clocks and a single server instance. If the bounds straddle the target, repeat from a better synchronized or lower-RTT client before claiming success. Keep the complete output of every run.
+
 ## Tests
 
     npm test
