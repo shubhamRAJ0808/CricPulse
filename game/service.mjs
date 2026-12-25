@@ -240,7 +240,7 @@ export async function tick(env, defer, force = false) {
     if (env.onCommitted && writes[0].meta.changes) {
       const committedAt = Date.now()
       for (const [i, b] of incoming.entries()) {
-        env.onCommitted(b.seq, { tickStartedAt, generatedAt: generated[i], batchStartedAt, committedAt })
+        env.onCommitted(b.seq, { tickStartedAt, generatedAt: generated[i], batchStartedAt, committedAt, sqlite: writes.sqlite })
       }
     }
     if (live && writes[0].meta.changes && hasModel(env)) {

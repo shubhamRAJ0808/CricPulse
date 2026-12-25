@@ -62,13 +62,22 @@ export function applyTemplates(env, b, result) {
   if (!lines.length) return
   const fresh = env.LLM_COMMENTARY_MODE === 'fresh'
   const db = env.DB.raw
-  const insert = db.prepare('INSERT OR IGNORE INTO ai_templates(outcome,template) VALUES(?,?)')
-  for (const line of lines) insert.run(b.value, line)
-  const nearby = db.prepare("SELECT coalesce(ai,json_extract(data,'$.commentary')) AS text FROM deliveries WHERE seq BETWEEN ? AND ?")
-    .all(b.seq - 1, b.seq + 1)
-  const text = choose(lines, b, nearby.map(r => r.text))
-  if (!text) return
-  const source = fresh ? 'live_ai' : 'cached_ai_template'
-  db.prepare("UPDATE deliveries SET ai=?,data=json_set(data,'$.commentarySource',?) WHERE seq=? AND ai IS NULL")
-    .run(text, source, b.seq)
+  // Publish templates and the optional delivery annotation in one durable commit.
+  db.exec('SAVEPOINT commentary')
+  try {
+    const insert = db.prepare('INSERT OR IGNORE INTO ai_templates(outcome,template) VALUES(?,?)')
+    for (const line of lines) insert.run(b.value, line)
+    const nearby = db.prepare("SELECT coalesce(ai,json_extract(data,'$.commentary')) AS text FROM deliveries WHERE seq BETWEEN ? AND ?")
+      .all(b.seq - 1, b.seq + 1)
+    const text = choose(lines, b, nearby.map(r => r.text))
+    if (text) {
+      const source = fresh ? 'live_ai' : 'cached_ai_template'
+      db.prepare("UPDATE deliveries SET ai=?,data=json_set(data,'$.commentarySource',?) WHERE seq=? AND ai IS NULL")
+        .run(text, source, b.seq)
+    }
+    db.exec('RELEASE commentary')
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK TO commentary; RELEASE commentary')
+    throw error
+  }
 }

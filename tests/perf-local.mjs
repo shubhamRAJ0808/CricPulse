@@ -41,7 +41,7 @@ async function serve() {
     ADMIN_EMAIL:'', ADMIN_PASSWORD:'', LLM_API_KEY:'', LLM_LOCAL:'1',
     LLM_URL:'http://127.0.0.1:1/mock', LLM_COMMENTARY_MODE:'fresh',
   }})
-  const batches=[], fanout=new Map()
+  const phases=[], batches=[], fanout=new Map()
   let prepares=0, lastData, sample
   const prepare=app.DB.raw.prepare.bind(app.DB.raw)
   app.DB.raw.prepare = (...args) => { prepares++; return prepare(...args) }
@@ -51,6 +51,7 @@ async function serve() {
     if(pending) overlapping++
     const result=batch(ops)
     batches.push(performance.now()-t)
+    phases.push(result.sqlite)
     return result
   }
   const send=WebSocket.prototype.send
@@ -80,7 +81,8 @@ async function serve() {
   const rows=[...fanout.values()]
   const metrics={started,completed,overlapping,prepares,
     loopMaxMs:round(loop.max/1e6), loopUtilPct:round(performance.eventLoopUtilization(initial).utilization*100),
-    batchMs:stats(batches), firstSendMs:stats(rows.map(r=>r.first)),fanoutMs:stats(rows.map(r=>r.span))}
+    beginMs:stats(phases.map(p=>p.beginMs)),statementMs:stats(phases.flatMap(p=>p.statementMs)),
+    commitMs:stats(phases.map(p=>p.commitMs)),batchMs:stats(batches), firstSendMs:stats(rows.map(r=>r.first)),fanoutMs:stats(rows.map(r=>r.span))}
   await app.close()
   rmSync(dir,{recursive:true,force:true,maxRetries:4})
   parentPort.postMessage(metrics)
@@ -90,8 +92,9 @@ async function serve() {
 async function run(n) {
   const worker=new Worker(new URL(import.meta.url))
   const clients=[],samples=[],parse=[],reference=new Map(),generation=[],storage=[]
-  const rounds=4
-  const timeout=AbortSignal.timeout(24000)
+  const rounds=Number(process.argv[2] || 8)
+  assert.ok(Number.isSafeInteger(rounds) && rounds>=4)
+  const timeout=AbortSignal.timeout(12000+rounds*2900)
   try {
     const [base]=await once(worker,'message',{signal:timeout})
     let failures=0

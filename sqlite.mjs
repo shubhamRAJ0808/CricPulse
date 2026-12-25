@@ -34,13 +34,23 @@ export function database(filename) {
       }
     },
     batch(commands) {
+      const start = performance.now()
       raw.exec('BEGIN IMMEDIATE')
+      const begun = performance.now()
       try {
-        const result = commands.map((cmd) => cmd.run())
+        const statementMs = []
+        const result = commands.map(cmd => {
+          const before = performance.now()
+          const value = cmd.run()
+          statementMs.push(performance.now() - before)
+          return value
+        })
+        const committing = performance.now()
         raw.exec('COMMIT')
+        result.sqlite = { beginMs: begun - start, statementMs, commitMs: performance.now() - committing }
         return result
       } catch (e) {
-        raw.exec('ROLLBACK')
+        if (raw.isTransaction) raw.exec('ROLLBACK')
         throw e
       }
     },

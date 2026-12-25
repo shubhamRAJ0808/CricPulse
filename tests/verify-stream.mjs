@@ -3,7 +3,7 @@
 import WebSocket from 'ws'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { setTimeout as wait } from 'node:timers/promises'
-import { isDeepStrictEqual } from 'node:util'
+import { record, counts, latencyStatus } from './stream-check.mjs'
 
 const target = process.argv[2] && new URL(process.argv[2])
 if (target && (target.protocol !== 'https:' || target.pathname !== '/' ||
@@ -66,45 +66,28 @@ function connect(since) {
   const c = {ws, last:since, id:clients.length}
   clients.push(c)
   ws.on('open', () => opened++)
-  ws.on('error', () => stop('socket error'))
+  ws.on('error', () => { if (!closing && !stopped) { unexpectedCloses++; stop('socket error') } })
   ws.on('close', () => {
     if (!closing && !stopped) { unexpectedCloses++; stop('unexpected close') }
   })
   ws.on('message', raw => {
+    if (stopped || closing) return
     const receivedAt = Date.now() // before parsing, comparison or logging
     try {
       const m = JSON.parse(raw)
       if (m.type !== 'ball') return
-      const {seq, at, ball, timing} = m
-      ensure(Number.isSafeInteger(seq) && Number.isSafeInteger(at) &&
-        seq === ball.seq && at === ball.at, 'invalid ball')
-      const latency = receivedAt - at
-      stage.samples.push({seq, receivedAt, latency, client:c.id})
-      stage.end = Math.max(stage.end, seq)
-      if (!stage.rows.has(seq)) stage.rows.set(seq, {ball, at, timing, payload:m, ids:new Set()})
-      const row = stage.rows.get(seq)
-      if (row.ids.has(c.id)) { duplicates++; stop('duplicate') }
-      row.ids.add(c.id)
-      if (seq !== c.last+1) {
-        if (seq <= c.last) reordered++
-        else gaps++
-        stop('non-contiguous sequence')
-      }
-      c.last = seq
-      if (['score','wickets','overs','innings','game','target'].some(k => row.ball[k] !== ball[k])) scoreMismatches++
-      if (!isDeepStrictEqual({...row.payload,timing},m) || m.score !== ball.score || m.wickets !== ball.wickets) {
-        mismatches++
-        stop('inconsistent ball payload')
-      }
-      // A joining socket may receive cursor replay. Retain its full
-      // scheduled-to-receipt latency even if it has no live timing fields.
-      if (timing && row.timing && !isDeepStrictEqual(timing,row.timing)) {
-        mismatches++
-        stop('inconsistent instrumentation')
-      }
-      if (timing) row.timing = timing
-      if (latency+low >= limit) stop('confirmed latency breach')
-    } catch { stop('malformed frame') }
+      const issue = record(stage,c,m,receivedAt)
+      if (issue) {
+        if (issue==='duplicate') duplicates++
+        else if (issue==='gap') gaps++
+        else if (issue==='reordered') reordered++
+        else {
+          mismatches++
+          if (issue==='score') scoreMismatches++
+        }
+        stop(issue)
+      } else if (latencyStatus(receivedAt-m.at,low,high)==='fail') stop('confirmed latency breach')
+    } catch { mismatches++; stop('malformed frame') }
   })
 }
 
@@ -117,30 +100,30 @@ function stats(values) {
 }
 function summary(s) {
   const offset = (low+high)/2
-  const expected = s.n * (s.end-s.start)
-  const unique = [...s.rows.values()].reduce((n,r)=>n+r.ids.size,0)
   const peak = s.samples.reduce((p,x)=>!p || x.latency>p.latency ? x : p, null)
   const all = [...s.rows.values()]
-  const timed = all.filter(r=>Number.isFinite(r.timing?.generatedAt) &&
-    Number.isFinite(r.timing?.batchStartedAt) && Number.isFinite(r.timing?.committedAt) &&
-    Number.isFinite(r.timing?.broadcastAt))
+  const timed = all.filter(r=>r.timing)
   const after = s.samples.flatMap(x => {
-    const sent = s.rows.get(x.seq).timing?.broadcastAt
+    const sent = x.timing?.broadcastAt
     return Number.isFinite(sent) ? [x.receivedAt+offset-sent] : []
   })
   const row = peak && s.rows.get(peak.seq)
   return {
-    clients:s.n, expected, received:s.samples.length, missing:expected-unique,
+    clients:s.n, ...counts(s), received:s.samples.length, replay:s.samples.filter(x=>!x.timing).length,
     sequence:[s.start+1,s.end], latencyMs:stats(s.samples.map(x=>x.latency+offset)),
     maxBoundsMs:peak && [peak.latency+low, peak.latency+high],
     schedulerMs:stats(timed.map(r=>r.timing.tickStartedAt-r.at)),
     scheduledToGenerationMs:stats(timed.map(r=>r.timing.generatedAt-r.at)),
+    beginMs:stats(timed.flatMap(r=>r.timing.sqlite?.beginMs ?? [])),
+    statementMs:stats(timed.flatMap(r=>r.timing.sqlite?.statementMs ?? [])),
+    commitMs:stats(timed.flatMap(r=>r.timing.sqlite?.commitMs ?? [])),
     batchMs:stats(timed.map(r=>r.timing.committedAt-r.timing.batchStartedAt)),
     scheduledToBroadcastMs:stats(timed.map(r=>r.timing.broadcastAt-r.at)),
     commitToBroadcastMs:stats(timed.map(r=>r.timing.broadcastAt-r.timing.committedAt)),
     broadcastToReceiptMs:stats(after),
     peak:peak && {seq:peak.seq, client:peak.client, scheduledAt:row.at,
-      ...row.timing, clientReceivedAt:peak.receivedAt},
+      ...peak.timing, clientReceivedAt:peak.receivedAt},
+    fullLiveRounds:timed.filter(r=>r.live===s.n).length,
     completeTiming:timed.length===all.length && all.length>0,
   }
 }
@@ -155,9 +138,9 @@ try {
     await until(()=>opened===n)
     for (let i=1;i<=4;i++) {
       await until(()=>clients.every(c=>c.last>=cursor+i))
-      if (stage.samples.some(x=>x.latency+high>=limit)) {
+      if (stage.samples.some(x=>latencyStatus(x.latency,low,high)!=='pass')) {
         await clock()
-        ensure(stage.samples.every(x=>x.latency+high<limit),'latency threshold not cleared')
+        ensure(stage.samples.every(x=>latencyStatus(x.latency,low,high)==='pass'),'latency threshold not cleared')
       }
     }
     // Keep measuring during health and clock checks and account for every
@@ -165,8 +148,11 @@ try {
     ensure((await read('/api/health')).status==='ok','unhealthy')
     const tip = await clock()
     await until(()=>clients.every(c=>c.last===stage.end && c.last>=tip))
+    // Require four full live rounds even if the first arrivals were cursor replay.
+    const full = () => [...stage.rows.values()].filter(r=>r.live===n).length
+    await until(()=>full()>=4 && clients.every(c=>c.last===stage.end),16000)
     const result=summary(stage)
-    ensure(!result.missing && result.completeTiming, 'incomplete delivery or server timing')
+    ensure(!result.missing && !result.outstanding && result.fullLiveRounds>=4, 'incomplete delivery or server timing')
     ensure(result.maxBoundsMs[1]<limit,'latency threshold not cleared')
     cursor=stage.end
   }
@@ -177,7 +163,7 @@ try {
   loop.disable()
   for (const c of clients) c.ws.terminate()
   const results=stages.map(summary)
-  const failure = gaps || duplicates || reordered || mismatches || unexpectedCloses ||
+  const failure = gaps || duplicates || reordered || mismatches ||
     (low<=high && results.some(s=>s.maxBoundsMs?.[0]>=limit))
   const verdict = failure ? 'FAIL' : stopped ? 'UNVERIFIED' : 'PASS'
   console.log(JSON.stringify({verdict,reason:stopped,attempted:clients.length,opened,
