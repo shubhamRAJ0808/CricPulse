@@ -1,5 +1,5 @@
 'use client'
-import React, { useEffect, useState, useRef } from 'react'
+import React, { useLayoutEffect, useEffect, useState, useRef } from 'react'
 import {
   Radio,
   Target,
@@ -36,7 +36,7 @@ function Logo() {
 }
 function Dialog({ title, close, children }) {
   const el = useRef(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const d = el.current
     d.showModal()
     document.body.style.overflow = 'hidden'
@@ -50,6 +50,16 @@ function Dialog({ title, close, children }) {
       ref={el}
       aria-label={title}
       onCancel={close}
+      onKeyDown={e => {
+        if (e.key !== 'Tab') return
+        const items = [...e.currentTarget.querySelectorAll('button,input,select,textarea,a[href]')]
+          .filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length)
+        if (items.length && e.target === (e.shiftKey ? items[0] : items.at(-1))) {
+          e.preventDefault()
+          const next = e.shiftKey ? items.at(-1) : items[0]
+          next.focus()
+        }
+      }}
       onClick={(e) => {
         if (e.target === el.current) close()
       }}
@@ -89,7 +99,7 @@ function Login({ show, signup, finish }) {
     }
   }
   return (
-    <form className="stack" onSubmit={submit}>
+    <form className="stack" onSubmit={submit} aria-describedby={error ? 'auth-error' : undefined}>
       {signup && (
         <label>
           Display name
@@ -105,6 +115,7 @@ function Login({ show, signup, finish }) {
         <span className="password">
           <input
             name="password"
+            aria-label="Password"
             type={reveal ? 'text' : 'password'}
             autoComplete={signup ? 'new-password' : 'current-password'}
             required
@@ -123,7 +134,7 @@ function Login({ show, signup, finish }) {
         </span>
       </label>
       {error && (
-        <p className="error" role="alert">
+        <p id="auth-error" className="error" role="alert">
           {error}
         </p>
       )}
@@ -191,7 +202,7 @@ function Alerts() {
       <button className="primary" disabled={busy} onClick={flip}>
         {busy ? 'Please wait…' : on ? 'Turn off alerts' : 'Enable wicket alerts'}
       </button>
-      {msg && <p className="error">{msg}</p>}
+      {msg && <p className="error" role="alert">{msg}</p>}
     </div>
   )
 }
@@ -207,7 +218,19 @@ export default function App() {
     [notice, say] = useState(''),
     [picks, setPicks] = useState([])
   const timeout = useRef(null)
-  const show = (title, v) => setDialog({ title, v, revision: live.revision })
+  const dialogOpener = useRef(null)
+  const show = (title, v, opener) => {
+    if (!dialog.title) dialogOpener.current = opener || document.activeElement
+    setDialog({ title, v, revision: live.revision })
+  }
+  useLayoutEffect(() => {
+    if (!dialog.title && dialogOpener.current) {
+      const trigger = dialogOpener.current.isConnected ? dialogOpener.current
+        : document.querySelector('header .profile, header .signin')
+      trigger?.focus({ preventScroll: true })
+      dialogOpener.current = null
+    }
+  }, [dialog.title])
   const close = () => setDialog({})
   function toast(s) {
     clearTimeout(timeout.current)
@@ -379,7 +402,7 @@ export default function App() {
               </aside>
             </div>
             <div className="mobileTools">
-              <button onClick={() => show('Ask Pulse')}>
+              <button onClick={e => show('Ask Pulse', undefined, e.currentTarget)}>
                 <Sparkles />
                 Ask Pulse
               </button>

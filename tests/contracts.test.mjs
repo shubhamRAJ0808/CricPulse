@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { start } from '../server.mjs'
+import webpush from 'web-push'
 import { tick } from '../game/service.mjs'
 import { buckets, nextPick, points, simulate } from '../game/cricket.mjs'
 
@@ -24,6 +25,42 @@ async function fixture(t) {
 }
 
 const prefix = 'matches/demo/'
+test('mock provider BLOCK returns 422 without persisting chat', async t => {
+  const request = global.fetch
+  const mock = t.mock.method(global, 'fetch', async () =>
+    Response.json({choices:[{message:{content:'BLOCK'}}]}))
+  const app = await start({host:'127.0.0.1', port:0, file:':memory:',
+    env:{LLM_API_KEY:'', LLM_LOCAL:'1', LLM_URL:'http://127.0.0.1:1/mock'}})
+  t.after(() => app.close())
+  const account = await request(app.url+'/api/auth/signup', {method:'POST',
+    body:JSON.stringify({name:'Fan',email:'sample@example.test',password:crypto.randomUUID()})})
+  const {token} = await account.json()
+  const response = await request(app.url+'/api/'+prefix+'chat',{method:'POST',
+    headers:{Authorization:'Bearer '+token},body:JSON.stringify({text:'A test message'})})
+  assert.equal(response.status,422)
+  assert.ok(mock.mock.callCount()>0)
+  assert.equal(app.DB.raw.prepare('SELECT count(*) AS n FROM chat').get().n,0)
+})
+
+test('push subscription and wicket notification use the committed sequence', async t => {
+  const send = t.mock.method(webpush,'sendNotification',async () => {})
+  const {app,call} = await fixture(t)
+  const sub = {endpoint:'https://fcm.googleapis.com/test',keys:{auth:'mock',p256dh:'mock'}}
+  const result = await call('push',sub)
+  assert.equal(result.status,200)
+  assert.ok(result.data.publicKey)
+  const raw = app.DB.raw
+  const last = JSON.parse(raw.prepare('SELECT data FROM deliveries ORDER BY seq DESC LIMIT 1').get().data)
+  const b = simulate(null,Date.now(),()=>0.05)
+  b.seq = last.seq+1
+  assert.ok(b.wicket)
+  raw.prepare('INSERT INTO deliveries(seq,game,at,data) VALUES(?,?,?,?)').run(b.seq,b.game,b.at,JSON.stringify(b))
+  for(let i=0;i<100 && !send.mock.callCount();i++) await new Promise(r=>setTimeout(r,20))
+  const [target,payload] = send.mock.calls[0].arguments
+  assert.deepEqual(target,sub)
+  assert.equal(JSON.parse(payload).seq,b.seq)
+})
+
 test('API status codes, admin reservation, invalid requests, logout and expiry', async t => {
   const { app, call, options } = await fixture(t)
   const admin = { email: options.env.ADMIN_EMAIL, password: options.env.ADMIN_PASSWORD }

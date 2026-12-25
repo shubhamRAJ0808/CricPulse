@@ -194,7 +194,9 @@ export async function tick(env, defer, force = false) {
     due += period
   }
   const live = record && incoming.length === 1
-  const variants = live ? cachedComment(db.raw, last, readBall(record)) : 0
+  let variants = 0
+  for (const [i, ball] of incoming.entries())
+    variants = cachedComment(db.raw, ball, i ? incoming[i-1] : record && readBall(record))
   const ops = []
   for (let i = 0; i < incoming.length; i += 18) {
     const pack = incoming.slice(i, i + 18)

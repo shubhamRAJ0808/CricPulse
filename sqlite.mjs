@@ -1,9 +1,15 @@
 import { DatabaseSync } from 'node:sqlite'
 import { readFileSync } from 'node:fs'
 // A small adapter keeps the match service identical on D1 and Node SQLite.
-export function database(filename) {
+export function database(filename, synchronous = 'FULL') {
+  if (synchronous !== 'FULL' && synchronous !== 'NORMAL')
+    throw new Error('SQLITE_SYNCHRONOUS must be FULL or NORMAL')
   const raw = new DatabaseSync(filename)
-  raw.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000')
+  raw.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=' + synchronous)
+  if (filename !== ':memory:' && raw.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') {
+    raw.close()
+    throw new Error('Persistent SQLite requires WAL')
+  }
   if (!raw.prepare("SELECT name FROM sqlite_master WHERE name='deliveries'").get()) {
     raw.exec('BEGIN;' + readFileSync(new URL('./schema.sql', import.meta.url), 'utf8') + ';COMMIT;')
   }

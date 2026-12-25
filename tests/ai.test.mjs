@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { database } from '../sqlite.mjs'
 import { model } from '../game/ai.mjs'
-import { cachedComment, generateComment, validTemplate } from '../game/commentary.mjs'
+import { templateCoverage, warmTemplates, cachedComment, generateComment, validTemplate } from '../game/commentary.mjs'
 import { readBall, tick } from '../game/service.mjs'
 import { simulate } from '../game/cricket.mjs'
 
@@ -174,4 +174,48 @@ test('timeout aborts once and releases the lease without refunding the attempt',
   assert.equal(row.status, 0)
   assert.equal(await ask(env, 2), '')
   assert.equal(mock.mock.callCount(), 1)
+})
+
+test('one budgeted warm-up covers nine outcomes, repeats and restart without network', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-warm-'))
+  const file = join(dir, 'test.db')
+  const env = {DB:database(file), LLM_LOCAL:'1', LLM_COMMENTARY_LIMIT:1}
+  t.after(() => {
+    env.DB.raw.close()
+    rmSync(dir,{recursive:true,force:true,maxRetries:4})
+  })
+  const mock = t.mock.method(global, 'fetch', async () =>
+    reply(JSON.stringify({templates:[variants[0], 'Invented name and score']})))
+  assert.equal(await warmTemplates(env), true)
+  assert.equal(mock.mock.callCount(),1)
+  assert.equal(env.DB.raw.prepare("SELECT count(*) AS n FROM ai_attempts WHERE feature='commentary'").get().n,1)
+  env.DB.raw.close()
+  env.DB = database(file)
+  env.DB.raw.exec("DELETE FROM ai_templates WHERE outcome='Nb'")
+  assert.equal(await warmTemplates(env), true)
+  const cache = templateCoverage(env.DB.raw)
+  assert.equal(cache.size,9)
+  for(const [value,lines] of cache){
+    assert.deepEqual(lines,[variants[0]])
+    const ball = {seq:1,value,bat:'Head',bow:'Bumrah'}
+    cachedComment(env.DB.raw,ball)
+    const next = {seq:2,value,bat:'Head',bow:'Bumrah'}
+    cachedComment(env.DB.raw,next,ball)
+    assert.equal(next.commentarySource,'cached_ai_template')
+    assert.match(next.commentary,/Bumrah to Head/)
+  }
+  await tick(env,()=>{})
+  assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM deliveries WHERE json_extract(data,'$.commentarySource')='cached_ai_template'").get().n,181)
+  assert.equal(mock.mock.callCount(),1)
+})
+
+test('invalid cache, malformed warm-up and exhausted quota keep honest local commentary', async t => {
+  const env=fixture(t,{LLM_COMMENTARY_LIMIT:1})
+  env.DB.raw.exec("INSERT INTO ai_templates VALUES('4','invented')")
+  const mock=t.mock.method(global,'fetch',async()=>reply('["invalid"]'))
+  assert.equal(await warmTemplates(env),false)
+  assert.equal(await warmTemplates(env),false)
+  assert.equal(mock.mock.callCount(),1)
+  assert.equal((await tick(env,()=>{})).commentarySource,'local_fallback')
+  assert.equal([...templateCoverage(env.DB.raw).values()].flat().length,0)
 })

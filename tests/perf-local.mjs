@@ -22,7 +22,7 @@ async function serve() {
   const { start } = await import('../server.mjs')
   const dir = mkdtempSync(join(tmpdir(), 'pulse-perf-'))
   const file = join(dir, 'test.sqlite')
-  const {raw} = database(file)
+  const {raw} = database(file, process.env.SQLITE_SYNCHRONOUS)
   const first = simulate(null, Date.now(), () => .9)
   raw.prepare('INSERT INTO timeline VALUES(1,?,42)').run(first.at)
   raw.prepare('INSERT INTO deliveries(seq,game,at,data) VALUES(1,1,?,?)').run(first.at,JSON.stringify(first))
@@ -79,7 +79,8 @@ async function serve() {
   await wait(650)
   loop.disable()
   const rows=[...fanout.values()]
-  const metrics={started,completed,overlapping,prepares,
+  const metrics={synchronous:app.DB.raw.prepare('PRAGMA synchronous').get().synchronous,
+    started,completed,overlapping,prepares,
     loopMaxMs:round(loop.max/1e6), loopUtilPct:round(performance.eventLoopUtilization(initial).utilization*100),
     beginMs:stats(phases.map(p=>p.beginMs)),statementMs:stats(phases.flatMap(p=>p.statementMs)),
     commitMs:stats(phases.map(p=>p.commitMs)),batchMs:stats(batches), firstSendMs:stats(rows.map(r=>r.first)),fanoutMs:stats(rows.map(r=>r.span))}

@@ -1,6 +1,29 @@
 # CricPulse | India AI Open, Round 2
 A mobile-first implementation of Krikbuzz Live. The demo simulates Australia batting first and India chasing at the MCG. It is fictional, uses no third-party live scores, and awards points only.
 
+## SQLite durability
+
+Disk databases require WAL. The server defaults to `SQLITE_SYNCHRONOUS=FULL`.
+The only other accepted value is `NORMAL`. It reduces WAL syncs while preserving
+transaction isolation and rollback. A host crash or power failure can lose recent
+commits already acknowledged to clients, including deliveries, chat and picks.
+Keep FULL unless this risk is explicitly accepted. Restart to apply a change.
+
+Run `node tests/sqlite-bench.mjs` for isolated FULL and NORMAL disk trials
+with default checkpoints and additional passive checkpoints every 100 inserts.
+Run `node tests/perf-local.mjs` once per mode to include WebSocket clients.
+Both use temporary databases. Local results cannot certify production latency.
+
+## Commentary cache
+
+Startup logs the effective journal mode, synchronization mode and validated outcome count.
+A background job fills missing outcome slots from existing validated templates or requests
+one reusable set through the normal commentary budget. Only placeholder-based templates
+are shared. Simulation supplies every name and outcome. Empty caches, provider failures
+and quota exhaustion retain local commentary until validation succeeds. Warm-up retries
+once per minute while incomplete, subject to the existing hourly task deduplication,
+cooldowns, concurrency and token limits. It never relabels previous fallback deliveries.
+
 ## Start the app
 
 Use **Node.js 24** and internet access for the first dependency installation. This edition includes a compiled client in web/. Extract the whole project first. On Windows, double-click START-WINDOWS.bat. Alternatively, in a terminal in this folder run

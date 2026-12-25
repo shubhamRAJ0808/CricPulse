@@ -29,9 +29,10 @@ function choose(lines, b, avoid) {
 export function cachedComment(db, b, previous) {
   try {
     const rows = db.prepare('SELECT template FROM ai_templates WHERE outcome=? ORDER BY template').all(b.value)
-    const text = choose(rows.map(r => r.template), b, [previous?.commentary])
+    const lines = rows.map(r => r.template).filter(validTemplate)
+    const text = choose(lines, b, [previous?.commentary]) || choose(lines, b, [])
     if (text) Object.assign(b, { commentary: text, commentarySource: 'cached_ai_template', generated: true })
-    return rows.length
+    return lines.length
   } catch {
     return 0
   }
@@ -54,11 +55,41 @@ export async function generateComment(env, b) {
   applyTemplates(env, b, result)
 }
 
-export function applyTemplates(env, b, result) {
+function validatedLines(result) {
   const parsed = parseObject(result)
   const candidates = Array.isArray(parsed) ? parsed : parsed?.templates
-  if (!Array.isArray(candidates) || candidates.length > 4) return
-  const lines = [...new Set(candidates.filter(validTemplate))]
+  if (!Array.isArray(candidates) || candidates.length > 4) return []
+  return [...new Set(candidates.filter(validTemplate))]
+}
+
+// Every accepted line is outcome-neutral. Only the simulator supplies facts.
+export function templateCoverage(db) {
+  const cache = new Map(Object.keys(outcomes).map(key => [key, []]))
+  for (const {outcome, template} of db.prepare('SELECT outcome,template FROM ai_templates').all())
+    if (validTemplate(template)) cache.get(outcome)?.push(template)
+  return cache
+}
+
+export async function warmTemplates(env) {
+  const db = env.DB.raw
+  const cache = templateCoverage(db)
+  const missing = [...cache.keys()].filter(key => !cache.get(key).length)
+  if (!missing.length) return true
+  let lines = [...new Set([...cache.values()].flat())].slice(0, 4)
+  if (!lines.length) {
+    const result = await model(env, 'commentary', templateInstruction +
+      ' Make the templates reusable across all listed outcomes. Return only the JSON object.',
+      {count:4, outcomes:missing.map(key => outcomes[key])}, 'templates:universal')
+    lines = validatedLines(result)
+  }
+  if (!lines.length || !db.isOpen) return false
+  env.DB.batch(missing.flatMap(key => lines.map(line =>
+    env.DB.prepare('INSERT OR IGNORE INTO ai_templates(outcome,template) VALUES(?,?)').bind(key,line))))
+  return true
+}
+
+export function applyTemplates(env, b, result) {
+  const lines = validatedLines(result)
   if (!lines.length) return
   const fresh = env.LLM_COMMENTARY_MODE === 'fresh'
   const db = env.DB.raw

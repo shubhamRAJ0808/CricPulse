@@ -121,7 +121,8 @@ export function Hero({ balls, status, show, toast }) {
           <span className="versus">VS</span>
           {side(1, first)}
         </div>
-        <div className="summary" role="status">
+        <div className="summary" role="status" aria-live="polite" aria-atomic="true">
+          <span className="srOnly">Delivery {b.seq}. {b.innings === 1 ? 'Australia' : 'India'} {b.score} runs for {b.wickets} wickets after {b.overs} overs. </span>
           {headline(b)}
         </div>
         <div className="rates">
@@ -200,6 +201,8 @@ export function Replay({ v, balls }) {
           </label>
           <input
             type="range"
+            aria-label="Replay delivery"
+            aria-valuetext={`Delivery ${index + 1} of ${balls.length}`}
             min={0}
             max={balls.length - 1}
             value={index}
@@ -488,7 +491,7 @@ export function MatchBody({ balls, show, reports }) {
             {l}
           </button>
         ))}
-        <button className="ask" onClick={() => show('Ask Pulse')}>
+        <button className="ask" onClick={e => show('Ask Pulse', undefined, e.currentTarget)}>
           <Sparkles />
           Ask Pulse
         </button>

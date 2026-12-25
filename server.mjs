@@ -6,6 +6,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import webpush from 'web-push'
+import { templateCoverage, warmTemplates } from './game/commentary.mjs'
+import { hasModel } from './game/ai.mjs'
 import { database } from './sqlite.mjs'
 import { api, reconcileAdmin, tick, pages, tip, messages, ordinal, ranks } from './game/service.mjs'
 import { limiter } from './game/limits.mjs'
@@ -25,8 +27,13 @@ function clientAddress(req, trusted) {
 }
 
 export async function start(options = {}) {
-  const DB = database(options.file || process.env.DB_FILE || 'cricpulse.sqlite')
+  const DB = database(options.file || process.env.DB_FILE || 'cricpulse.sqlite',
+    options.env?.SQLITE_SYNCHRONOUS ?? process.env.SQLITE_SYNCHRONOUS)
   const env = { ...process.env, ...options.env, DB, allow: limiter(), moderating: new Map() }
+  const journal = DB.raw.prepare('PRAGMA journal_mode').get().journal_mode
+  const sync = DB.raw.prepare('PRAGMA synchronous').get().synchronous
+  const covered = [...templateCoverage(DB.raw).values()].filter(lines => lines.length).length
+  console.error('SQLite journal=%s synchronous=%s commentary=%d/9', journal, ['OFF','NORMAL','FULL','EXTRA'][sync], covered)
   await reconcileAdmin(env)
   const trusted = new Set((env.TRUSTED_PROXY_IPS || '').split(',').map(ip => ip.trim()).filter(ip => isIP(ip)))
   const defer = (p) => Promise.resolve(p).catch((e) => console.error(e.message))
@@ -275,12 +282,28 @@ export async function start(options = {}) {
       .once('error', reject)
       .listen(options.port ?? Number(process.env.PORT || 3000), options.host || '0.0.0.0', resolve),
   )
+  // Defer network access until after startup. Only retry while coverage is incomplete.
+  let warmTimer
+  async function warm() {
+    if (closed) return
+    try {
+      if (await warmTemplates(env)) {
+        if (!closed) console.error('Validated commentary coverage 9/9')
+        return
+      }
+    } catch {
+      if (!closed) console.warn('Commentary warm-up unavailable')
+    }
+    if (!closed && hasModel(env)) warmTimer = setTimeout(warm, 60000).unref()
+  }
+  if (covered < 9 && (covered || hasModel(env))) warmTimer = setTimeout(warm, 0).unref()
   return {
     server,
     DB,
     url: 'http://127.0.0.1:' + server.address().port,
     close: async () => {
       closed = true
+      clearTimeout(warmTimer)
       clearTimeout(timer)
       for (const ws of wss.clients) ws.terminate()
       wss.close()
