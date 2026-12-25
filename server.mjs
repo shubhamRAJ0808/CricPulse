@@ -1,21 +1,48 @@
+import { pipeline } from 'node:stream/promises'
 import http from 'node:http'
+import { isIP } from 'node:net'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import webpush from 'web-push'
+import { templateCoverage, warmTemplates } from './game/commentary.mjs'
+import { hasModel } from './game/ai.mjs'
 import { database } from './sqlite.mjs'
-import { api, tick, after, messages, ordinal, ranks, list } from './game/service.mjs'
-import { total } from './game/cricket.mjs'
+import { api, reconcileAdmin, tick, pages, tip, messages, ordinal, ranks } from './game/service.mjs'
+import { limiter } from './game/limits.mjs'
+import { period, total } from './game/cricket.mjs'
+
+// Opt in only for explicitly trusted proxy addresses. Each proxy must
+// overwrite X-Forwarded-For or append the address of its direct peer.
+function clientAddress(req, trusted) {
+  let peer = req.socket.remoteAddress
+  const chain = (req.headers['x-forwarded-for'] || '').split(',')
+  while (chain.length && trusted.has(peer)) {
+    const next = chain.pop().trim()
+    if (!isIP(next)) break
+    peer = next
+  }
+  return peer
+}
 
 export async function start(options = {}) {
-  const DB = database(options.file || process.env.DB_FILE || 'cricpulse.sqlite')
-  const env = { ...process.env, ...options.env, DB }
+  const DB = database(options.file || process.env.DB_FILE || 'cricpulse.sqlite',
+    options.env?.SQLITE_SYNCHRONOUS ?? process.env.SQLITE_SYNCHRONOUS)
+  const env = { ...process.env, ...options.env, DB, allow: limiter(), moderating: new Map() }
+  const journal = DB.raw.prepare('PRAGMA journal_mode').get().journal_mode
+  const sync = DB.raw.prepare('PRAGMA synchronous').get().synchronous
+  const covered = [...templateCoverage(DB.raw).values()].filter(lines => lines.length).length
+  console.error('SQLite journal=%s synchronous=%s commentary=%d/9', journal, ['OFF','NORMAL','FULL','EXTRA'][sync], covered)
+  await reconcileAdmin(env)
+  const trusted = new Set((env.TRUSTED_PROXY_IPS || '').split(',').map(ip => ip.trim()).filter(ip => isIP(ip)))
   const defer = (p) => Promise.resolve(p).catch((e) => console.error(e.message))
   const web = fileURLToPath(new URL('./web/', import.meta.url))
   DB.raw.exec(
     'CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, data TEXT); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT)',
   )
+  DB.raw.prepare("INSERT OR IGNORE INTO settings VALUES('epoch',?)").run(crypto.randomUUID())
+  env.epoch = DB.raw.prepare("SELECT data FROM settings WHERE key='epoch'").get().data
   const setting = DB.raw.prepare("SELECT data FROM settings WHERE key='vapid'").get()
   const keys = setting ? JSON.parse(setting.data) : webpush.generateVAPIDKeys()
   if (!setting) DB.raw.prepare("INSERT INTO settings VALUES('vapid',?)").run(JSON.stringify(keys))
@@ -83,9 +110,11 @@ export async function start(options = {}) {
           }),
           env,
           defer,
+          clientAddress(req, trusted),
         )
         res.writeHead(response.status, Object.fromEntries(response.headers))
-        return res.end(Buffer.from(await response.arrayBuffer()))
+        await pipeline(response.body, res)
+        return
       }
       if (!/^\/[a-zA-Z0-9_\-.]*$/.test(p) || p === '/.' || p === '/..') {
         res.writeHead(404)
@@ -111,6 +140,7 @@ export async function start(options = {}) {
       res.setHeader('Cache-Control', 'no-cache')
       fs.createReadStream(file).pipe(res)
     } catch (e) {
+      if (res.headersSent) return res.destroy()
       res.writeHead(400)
       res.end('Bad request')
     }
@@ -122,94 +152,159 @@ export async function start(options = {}) {
       connect(ws, url.searchParams).catch(() => ws.terminate()),
     )
   })
-  const event = (b) => JSON.stringify({ type: 'ball', ...b, ballNumber: b.ball, ball: b })
-  function send(ws, data) {
-    if (ws.readyState !== 1) return
-    if (ws.bufferedAmount > 4e6) return ws.close(1013, 'Reconnect with cursor')
-    ws.send(data)
-  }
-  let latest = (await tick(env, defer)).seq
+  const event = (b, timing) => JSON.stringify({ type: 'ball', ...b, ballNumber: b.ball, ball: b, timing })
+  const first = await tick(env, defer)
+  let latest = first.seq
+  let nextAt = first.at + period
+  const timings = new Map()
+  env.onCommitted = (seq, timing) => timings.set(seq, timing)
   let chatId = DB.raw.prepare('SELECT max(id) AS id FROM chat').get().id || 0
-  async function connect(ws, p) {
-    ws.on('error', () => ws.terminate())
-    ws.on('message', (m) => {
-      if (m.toString() === 'ping') send(ws, '{"type":"pong"}')
-    })
-    ws.seq = ordinal(p.get('since'))
-    ws.chatId = ordinal(p.get('chat'))
-    // Queue live updates behind the database replay, then drain in process order.
-    ws.queue = []
-    for (const b of await after(DB, ws.seq)) deliver(ws, event(b), b.seq, 0)
-    for (const m of await messages(DB, ws.chatId))
-      deliver(ws, JSON.stringify({ type: 'chat', message: m }), 0, m.id)
-    for (const args of ws.queue) deliver(ws, ...args)
-    ws.queue = null
-  }
-  function deliver(ws, data, seq, id) {
+
+  // One writer per client. Awaiting ws.send's callback yields to socket backpressure.
+  async function deliver(ws, data, seq, id) {
     if ((seq && seq <= ws.seq) || (id && id <= ws.chatId)) return
-    send(ws, data)
+    if (ws.readyState !== 1) throw Error('Socket closed')
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => ws.terminate(), 30000)
+      ws.send(data, { binary: false }, error => {
+        clearTimeout(timeout)
+        if (error) reject(error)
+        else resolve()
+      })
+    })
     if (seq) ws.seq = seq
     if (id) ws.chatId = id
   }
-  function broadcast(data, seq = 0, id = 0) {
-    for (const ws of wss.clients) {
-      if (ws.queue) ws.queue.push([data, seq, id])
-      else deliver(ws, data, seq, id)
+
+  async function drain(ws) {
+    ws.writing = true
+    while (ws.pending.length) {
+      const args = ws.pending.shift()
+      ws.bytes -= args[3]
+      await deliver(ws, ...args)
     }
+    ws.writing = false
   }
-  let working = false,
-    lastAI = 0
+
+  function enqueue(ws, data, seq = 0, id = 0, bytes = Buffer.byteLength(data)) {
+    if (ws.readyState !== 1) return
+    ws.bytes += bytes
+    if (ws.pending.length >= 1024 || ws.bytes > 2 * 1024 * 1024)
+      return ws.close(1013, 'Reconnect with cursor')
+    ws.pending.push([data, seq, id, bytes])
+    if (!ws.writing) drain(ws).catch(() => ws.terminate())
+  }
+
+  async function connect(ws, p) {
+    ws.on('error', () => ws.terminate())
+    ws.on('message', m => {
+      if (m.toString() === 'ping') enqueue(ws, '{"type":"pong"}')
+    })
+    const through = tip(DB)
+    ws.seq = p.has('since') ? Math.min(through, ordinal(p.get('since'))) : through
+    ws.chatId = ordinal(p.get('chat'))
+    ws.pending = []
+    ws.bytes = 0
+    ws.writing = true
+    const chat = await messages(DB, ws.chatId)
+    for await (const page of pages(DB, ws.seq, through))
+      for (const b of page) await deliver(ws, event(b), b.seq, 0)
+    for (const m of chat)
+      await deliver(ws, JSON.stringify({ type: 'chat', message: m }), 0, m.id)
+    await drain(ws)
+  }
+
+  function broadcast(data, seq = 0, id = 0) {
+    // Share one UTF-8 encoding while preserving text frames and per-client backpressure.
+    const payload = Buffer.from(data)
+    for (const ws of wss.clients) enqueue(ws, payload, seq, id, payload.length)
+  }
+  env.onReport = report => broadcast(JSON.stringify({ type: 'report', report }))
+  const head = DB.raw.prepare('SELECT seq FROM deliveries ORDER BY seq DESC LIMIT 1')
+  const chatHead = DB.raw.prepare('SELECT max(id) AS id FROM chat')
+  const updates = DB.raw.prepare(
+    "SELECT seq,ai,json_extract(data,'$.commentarySource') AS source FROM deliveries WHERE seq>? AND ai IS NOT NULL")
   const generated = new Set()
-  const timer = setInterval(async () => {
-    if (working) return
-    working = true
+  let lastAI = 0, timer, closed = false
+  // Wake at the actual simulation deadline. Keep the old 80 ms ceiling
+  // for admin advances, chat and writes made outside this scheduler.
+  function schedule(retry = false) {
+    if (!closed) timer = setTimeout(poll, retry ? 80 : Math.max(1, Math.min(80, nextAt - Date.now())))
+  }
+  async function poll() {
+    let failed = false
     try {
-      const b = await tick(env, defer)
-      if (b.seq > latest) {
-        for (const x of b.seq === latest + 1 ? [b] : await after(DB, latest)) {
-          latest = x.seq
-          broadcast(event(x), x.seq)
-          if (x.wicket) defer(notify(x))
-          if (x.ended || x.endOver)
-            broadcast(JSON.stringify({ type: 'leaderboard', leaderboard: await ranks(DB) }))
+      if (Date.now() >= nextAt || head.get().seq > latest) {
+        const b = await tick(env, defer)
+        nextAt = b.at + period
+        const batches = b.seq === latest + 1 ? [[b]] : pages(DB, latest, b.seq)
+        for await (const batch of batches) {
+          for (const x of batch) {
+            latest = x.seq
+            // Only live broadcasts have a transmission timestamp. Cursor
+            // replay deliberately carries the original ball without a new one.
+            const timing = { ...timings.get(x.seq), broadcastAt: Date.now() }
+            timings.delete(x.seq)
+            broadcast(event(x, timing), x.seq)
+            if (x.wicket) defer(notify(x))
+            if (x.ended || x.endOver)
+              broadcast(JSON.stringify({ type: 'leaderboard', leaderboard: await ranks(DB) }))
+          }
         }
       }
       if (!wss.clients.size) return
-      for (const m of await messages(DB, chatId)) {
-        chatId = m.id
-        broadcast(JSON.stringify({ type: 'chat', message: m }), 0, m.id)
+      if (chatHead.get().id > chatId) {
+        for (const m of await messages(DB, chatId)) {
+          chatId = m.id
+          broadcast(JSON.stringify({ type: 'chat', message: m }), 0, m.id)
+        }
       }
       if ((env.LLM_API_KEY || env.LLM_LOCAL) && Date.now() - lastAI > 400) {
         lastAI = Date.now()
-        for (const c of await list(
-          DB,
-          'SELECT seq,ai FROM deliveries WHERE seq>? AND ai IS NOT NULL',
-          latest - 10,
-        )) {
+        for (const c of updates.all(latest - 10)) {
           if (!generated.has(c.seq)) {
-            broadcast(JSON.stringify({ type: 'commentary', seq: c.seq, text: c.ai }))
+            broadcast(JSON.stringify({ type: 'commentary', seq: c.seq, text: c.ai, commentarySource: c.source || 'live_ai' }))
             generated.add(c.seq)
           }
         }
         for (const seq of generated) if (seq < latest - 10) generated.delete(seq)
       }
     } catch (e) {
+      failed = true
       console.error(e.message)
     } finally {
-      working = false
+      schedule(failed)
     }
-  }, 80)
+  }
+  schedule()
   await new Promise((resolve, reject) =>
     server
       .once('error', reject)
       .listen(options.port ?? Number(process.env.PORT || 3000), options.host || '0.0.0.0', resolve),
   )
+  // Defer network access until after startup. Only retry while coverage is incomplete.
+  let warmTimer
+  async function warm() {
+    if (closed) return
+    try {
+      if (await warmTemplates(env)) {
+        if (!closed) console.error('Validated commentary coverage 9/9')
+        return
+      }
+    } catch {
+      if (!closed) console.warn('Commentary warm-up unavailable')
+    }
+    if (!closed && hasModel(env)) warmTimer = setTimeout(warm, 60000).unref()
+  }
+  if (covered < 9 && (covered || hasModel(env))) warmTimer = setTimeout(warm, 0).unref()
   return {
     server,
     DB,
     url: 'http://127.0.0.1:' + server.address().port,
     close: async () => {
-      clearInterval(timer)
+      closed = true
+      clearTimeout(warmTimer)
+      clearTimeout(timer)
       for (const ws of wss.clients) ws.terminate()
       wss.close()
       await new Promise((r) => server.close(r))

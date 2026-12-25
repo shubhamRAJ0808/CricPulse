@@ -41,6 +41,18 @@ export function notifyWicket(b) {
     }),
   )
 }
+export function cacheState(value) {
+  if (Array.isArray(value)) return { balls: value, epoch: 'legacy' }
+  if (Array.isArray(value?.balls) && typeof value.epoch === 'string') return value
+  return { balls: [], epoch: '' }
+}
+
+// Fetch a small overlap for late commentary but validate the actual cursor.
+export function syncPath(cursor, chat, epoch) {
+  const since = cursor > 4 ? cursor - 4 : cursor
+  return match + 'sync?' + new URLSearchParams({ since, cursor, chat, epoch })
+}
+
 export function useLive() {
   const [balls, setBalls] = useState([]),
     [chat, setChat] = useState([]),
@@ -48,15 +60,18 @@ export function useLive() {
     [catchup, setCatch] = useState(null),
     [offset, setOffset] = useState(0),
     [model, setModel] = useState(false),
+    [revision, setRevision] = useState(0),
     [reports, setReports] = useState([])
   useEffect(() => {
+    const cached = cacheState(store('score'))
     let lastFetch = 0
     let dead = false,
       socket,
       retry,
       check,
       attempt = 0,
-      items = store('score') || [],
+      items = cached.balls,
+      epoch = cached.epoch,
       cursor = items.at(-1)?.seq || 0,
       chatId = 0,
       seen = Date.now(),
@@ -65,10 +80,11 @@ export function useLive() {
       missed = cursor
     setBalls(items)
     function merge(newBalls) {
-      if (newBalls.length && newBalls.at(-1).seq <= cursor && newBalls.some((x) => x.generated)) {
+      if (newBalls.length && newBalls.some((x) => x.generated)) {
         const updated = new Map(newBalls.filter((x) => x.generated).map((x) => [x.seq, x]))
-        if (items.some((x) => !x.generated && updated.has(x.seq))) {
+        if (items.some((x) => updated.has(x.seq) && x.commentary !== updated.get(x.seq).commentary)) {
           items = items.map((x) => updated.get(x.seq) || x)
+          store('score', { balls: items, epoch })
           setBalls(items)
         }
       }
@@ -88,7 +104,7 @@ export function useLive() {
       missed = 0
       cursor = last.seq
       items = items.concat(fresh).filter((x) => x.game === last.game)
-      store('score', items)
+      store('score', { balls: items, epoch })
       setBalls(items)
     }
     function addChat(rows) {
@@ -116,15 +132,17 @@ export function useLive() {
         socket = null
         return
       }
+      const current = socket
+      const valid = () => !dead && socket === current
       socket.onopen = () => {
-        if (!dead) {
+        if (valid()) {
           seen = Date.now()
           setStatus('Live')
           attempt = 0
         }
       }
       socket.onmessage = (e) => {
-        if (dead) return
+        if (!valid()) return
         seen = Date.now()
         const msg = JSON.parse(e.data)
         if (msg.type === 'ball') {
@@ -135,20 +153,22 @@ export function useLive() {
           merge([msg.ball])
           setStatus('Live')
         }
-        if (msg.type === 'ball' && msg.ball.ended)
-          setTimeout(() => {
-            if (!dead) sync()
-          }, 3200)
+        if (msg.type === 'report' && msg.report.game === items.at(-1)?.game) {
+          setReports(rows => [...rows.filter(r => r.game === msg.report.game &&
+            r.innings !== msg.report.innings), msg.report])
+        }
         if (msg.type === 'chat') addChat([msg.message])
         if (msg.type === 'commentary') {
           items = items.map((x) =>
-            x.seq === msg.seq ? { ...x, generated: true, commentary: msg.text } : x,
+            x.seq === msg.seq ? { ...x, generated: true, commentary: msg.text, commentarySource: msg.commentarySource } : x,
           )
+          store('score', { balls: items, epoch })
           setBalls(items)
         }
       }
-      socket.onerror = () => socket?.close()
+      socket.onerror = () => current.close()
       socket.onclose = () => {
+        if (!valid()) return
         socket = null
         if (!dead) {
           missed = cursor
@@ -163,15 +183,29 @@ export function useLive() {
       busy = true
       try {
         lastFetch = Date.now()
-        const data = await api(
-          match + 'sync?since=' + (cursor > 4 ? cursor - 4 : cursor) + '&chat=' + chatId,
-        )
+        const data = await api(syncPath(cursor, chatId, epoch))
         if (dead) return
+        epoch = data.epoch
+        if (data.reset) {
+          // Invalidate handlers before close. Old queued messages may still fire.
+          const stale = socket
+          socket = null
+          stale?.close()
+          items = []
+          cursor = chatId = missed = attempt = lastTry = 0
+          store('score', null)
+          setBalls([])
+          setChat([])
+          setCatch(null)
+          setRevision(v => v + 1)
+        }
         merge(data.balls)
         addChat(data.chat)
         setStatus('Live')
         setModel(data.model)
-        setReports(data.reports)
+        // A report may arrive over the socket while this snapshot is in flight.
+        setReports(rows => [...data.reports, ...rows.filter(r => !data.reset &&
+          r.game === items.at(-1)?.game && !data.reports.some(x => x.game === r.game && x.innings === r.innings))])
         setOffset(data.now - Date.now())
         if (!socket && Date.now() - lastTry > Math.min(attempt * 5000, 60000)) open()
       } catch {
@@ -231,5 +265,5 @@ export function useLive() {
       document.removeEventListener('visibilitychange', resume)
     }
   }, [])
-  return { balls, chat, setChat, status, catchup, setCatch, offset, model, reports }
+  return { revision, balls, chat, setChat, status, catchup, setCatch, offset, model, reports }
 }

@@ -1,7 +1,7 @@
 import WebSocket from 'ws'
 import { start } from '../server.mjs'
 import assert from 'node:assert/strict'
-const app = process.argv[2] ? null : await start({ file: ':memory:', port: 0, host: '127.0.0.1' })
+const app = process.argv[2] ? null : await start({ file: ':memory:', env: { LLM_LOCAL: '', LLM_API_KEY: '' }, port: 0, host: '127.0.0.1' })
 const base = app?.url || process.argv[2].replace(/\/$/, '')
 const url = base.replace(/^http/, 'ws') + '/ws?matchId=demo&since='
 const clients = [],
@@ -34,11 +34,16 @@ try {
   await Promise.all(Array.from({ length: 50 }, () => measure(seq, 4, true)))
   const replay = await measure(seq, 5, false)
   assert.equal(replay, seq + 5)
+  const health = await fetch(base + '/api/health')
+  assert.equal(health.status, 200)
+  assert.deepEqual(await health.json(), { status: 'ok' })
   samples.sort((a, b) => a - b)
   console.log(
     JSON.stringify({
       clients: 50,
       received: samples.length,
+      health: health.status,
+      sequenceCheck: "passed",
       p95ms: samples[189],
       maxMs: samples.at(-1),
       replay: '4 missed + 1 live in sequence',

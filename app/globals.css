@@ -8,11 +8,11 @@
   --bg: #f4f6f8;
   --card: #fff;
   --text: #141d2e;
-  --muted: #626e80;
+  --muted: #586578;
   --line: #e4e8ed;
   --soft: #f3f6f9;
-  --accent: #007d59;
-  --green: #008761;
+  --accent: #00704f;
+  --green: #007551;
   --pale: #e6f7ef;
   --ai: #6942ce;
   --aisoft: #f3efff;
@@ -28,7 +28,7 @@
   --line: #2a3645;
   --soft: #1e2a3a;
   --accent: #55e3b2;
-  --green: #008761;
+  --green: #007551;
   --pale: #133930;
   --ai: #c1aaff;
   --aisoft: #2b2548;
@@ -739,7 +739,7 @@ aside,
 }
 .out,
 .error {
-  color: #d84050;
+  color: #b6253c;
 }
 .over {
   background: var(--soft);
@@ -1791,8 +1791,20 @@ input[type='range'] {
     padding: 0 6px;
   }
 }
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+[data-theme='night'] .out,
+[data-theme='night'] .error { color: #ff97a3; }
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *, *::before, *::after {
+    animation: none !important;
+    scroll-behavior: auto !important;
     transition: none !important;
   }
 }

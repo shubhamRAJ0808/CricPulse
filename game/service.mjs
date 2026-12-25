@@ -1,5 +1,7 @@
-import { simulate, period, buckets, nextPick, group, highlights } from './cricket.mjs'
-import { abuse, answer, ballComment, report, hasModel } from './analyst.mjs'
+import { simulate, period, buckets, nextPick, group } from './cricket.mjs'
+import { abuse, answer, report } from './analyst.mjs'
+import { hasModel } from './ai.mjs'
+import { cachedComment, generateComment } from './commentary.mjs'
 const sql = (db, s, ...args) => (args.length ? db.prepare(s).bind(...args) : db.prepare(s))
 export const row = (db, s, ...args) => sql(db, s, ...args).first()
 export const list = async (db, s, ...args) => (await sql(db, s, ...args).all()).results
@@ -22,6 +24,23 @@ async function hash(password, salt) {
     ),
   )
 }
+// Reconcile persisted sessions before accepting traffic. Fan sessions and
+// administrator sessions with unchanged credentials survive a restart.
+export async function reconcileAdmin(env) {
+  const db = env.DB.raw
+  env.ADMIN_EMAIL = env.ADMIN_EMAIL?.trim().toLowerCase()
+  for (const admin of db.prepare("SELECT id,email,salt,hash FROM fans WHERE role='admin'").all()) {
+    const active = env.ADMIN_EMAIL === admin.email && env.ADMIN_PASSWORD
+    if (active && await hash(env.ADMIN_PASSWORD, admin.salt) === admin.hash) continue
+    db.prepare('DELETE FROM sessions WHERE uid=?').run(admin.id)
+    if (active) {
+      const salt = random()
+      db.prepare('UPDATE fans SET salt=?,hash=? WHERE id=?')
+        .run(salt, await hash(env.ADMIN_PASSWORD, salt), admin.id)
+    }
+  }
+}
+
 async function auth(db, env, path, body) {
   const { email: raw, password, name } = body
   const email = String(raw || '')
@@ -72,11 +91,43 @@ async function auth(db, env, path, body) {
   return json({ token, user: { id: u.id, email, name: u.name, role: u.role } })
 }
 export const readBall = (r) => ({
+  commentarySource: r.ai ? 'live_ai' : 'local_fallback',
   ...JSON.parse(r.data),
   ...(r.ai ? { commentary: r.ai, generated: true } : {}),
 })
-export const after = async (db, since) =>
-  (await list(db, 'SELECT data,ai FROM deliveries WHERE seq>? ORDER BY seq', since)).map(readBall)
+export function tip(db) {
+  return db.raw.prepare('SELECT max(seq) AS seq FROM deliveries').get().seq || 0
+}
+
+// A fixed inclusive upper bound separates the snapshot from later broadcasts.
+export async function* pages(db, since, through = tip(db)) {
+  while (since < through) {
+    const rows = await list(db,
+      'SELECT seq,data,ai FROM deliveries WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128',
+      since, through)
+    if (!rows.length) return
+    since = rows.at(-1).seq
+    yield rows.map(readBall)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+async function* ballJSON(db, since, through, metadata) {
+  yield '{"balls":['
+  let separator = ''
+  for await (const page of pages(db, since, through)) {
+    yield separator + page.map(b => JSON.stringify(b)).join(',')
+    separator = ','
+  }
+  yield metadata ? '],' + JSON.stringify(metadata).slice(1) : ']}'
+}
+
+function ballResponse(db, since, through, metadata) {
+  return new Response(ballJSON(db, since, through, metadata), {
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  })
+}
+
 const history = async (db, g) =>
   (await list(db, 'SELECT data,ai FROM deliveries WHERE game=? ORDER BY seq', g)).map(readBall)
 export const messages = (db, since = 0) =>
@@ -99,28 +150,25 @@ function draw(seed, seq) {
   v = Math.imul(v ^ (v >>> 15), 0x735a2d97)
   return ((v ^ (v >>> 15)) >>> 0) / 4294967296
 }
-async function enrich(env, b) {
-  if (!hasModel(env)) return
+export async function summarize(env, b) {
   const db = env.DB
-  const c = await ballComment(env, b)
-  if (c !== b.commentary) await sql(db, 'UPDATE deliveries SET ai=? WHERE seq=?', c, b.seq).run()
-  if (b.ended) {
-    const facts = await report(
-      env,
-      (await history(db, b.game)).filter((x) => x.innings === b.innings),
-    )
-    await sql(
-      db,
-      'INSERT OR REPLACE INTO reports VALUES(?,?,?)',
-      b.game,
-      b.innings,
-      JSON.stringify(facts),
-    ).run()
-  }
+  const { summary, source } = await report(
+    env,
+    (await history(db, b.game)).filter((x) => x.innings === b.innings),
+  )
+  await sql(
+    db,
+    'INSERT OR REPLACE INTO reports(game,innings,summary,source) VALUES(?,?,?,?)',
+    b.game,
+    b.innings,
+    JSON.stringify(summary), source,
+  ).run()
+  env.onReport?.({ game: b.game, innings: b.innings, summary: JSON.stringify(summary), source })
 }
 export async function tick(env, defer, force = false) {
   const db = env.DB
-  let record = await row(db, 'SELECT data,ai FROM deliveries ORDER BY seq DESC LIMIT 1')
+  const tickStartedAt = Date.now()
+  const record = await row(db, 'SELECT data,ai FROM deliveries ORDER BY seq DESC LIMIT 1')
   let last = record ? readBall(record) : null
   const now = Date.now()
   if (last && !force && now - last.at < period) return last
@@ -133,6 +181,7 @@ export async function tick(env, defer, force = false) {
     ).run()
   const clock = await row(db, 'SELECT * FROM timeline WHERE id=1')
   const incoming = []
+  const generated = []
   // After an unobserved worker suspension, resume the clock with bounded work.
   let due = last ? last.at + period : clock.origin
   if (now - due > 250 * period) due = now - 180 * period
@@ -140,9 +189,14 @@ export async function tick(env, defer, force = false) {
   while (due <= now) {
     const roll = draw(clock.extra, (last?.seq || 0) + 1)
     last = simulate(last, due, () => roll)
+    if (env.onCommitted) generated.push(Date.now())
     incoming.push(last)
     due += period
   }
+  const live = record && incoming.length === 1
+  let variants = 0
+  for (const [i, ball] of incoming.entries())
+    variants = cachedComment(db.raw, ball, i ? incoming[i-1] : record && readBall(record))
   const ops = []
   for (let i = 0; i < incoming.length; i += 18) {
     const pack = incoming.slice(i, i + 18)
@@ -183,20 +237,34 @@ export async function tick(env, defer, force = false) {
     }
   }
   if (ops.length) {
+    const batchStartedAt = Date.now()
     const writes = await db.batch(ops)
-    if (writes[0].meta.changes) for (const b of incoming.slice(-3)) defer(enrich(env, b).catch(() => {}))
+    if (env.onCommitted && writes[0].meta.changes) {
+      const committedAt = Date.now()
+      for (const [i, b] of incoming.entries()) {
+        env.onCommitted(b.seq, { tickStartedAt, generatedAt: generated[i], batchStartedAt, committedAt, sqlite: writes.sqlite })
+      }
+    }
+    if (live && writes[0].meta.changes && hasModel(env)) {
+      // Let the tick return before scheduling any network or quota work.
+      const later = fn => defer(new Promise(resolve => setImmediate(resolve)).then(() => fn(env, last)).catch(() => {}))
+      if (last.ended) later(summarize)
+      if (variants < 3 || env.LLM_COMMENTARY_MODE === 'fresh') later(generateComment)
+    }
     if (!writes[0].meta.changes)
       last = readBall(await row(db, 'SELECT data,ai FROM deliveries ORDER BY seq DESC LIMIT 1'))
   }
   return last
 }
 export const ordinal = (s) => (Number.isSafeInteger(+s) && +s >= 0 ? +s : 0)
-export async function api(request, env, defer) {
+export async function api(request, env, defer, peer = 'local') {
   try {
     const url = new URL(request.url),
       path = url.pathname,
       post = request.method === 'POST',
       db = env.DB
+    // A small clock sample must never advance the simulation or schedule AI.
+    if (!post && path === '/api/clock') return json({ seq: tip(db), now: Date.now() })
     if (path === '/api/health') return json({ status: 'ok' })
     let body = {}
     if (post) {
@@ -209,8 +277,15 @@ export async function api(request, env, defer) {
       }
       check(body && typeof body === 'object', 'Invalid request.')
     }
-    if (post && ['/api/auth/signup', '/api/auth/login'].includes(path))
+    if (post && ['/api/auth/signup', '/api/auth/login'].includes(path)) {
+      const login = path.endsWith('/login')
+      check(env.allow(path + ':' + peer, login ? 60 : 10), 'Too many attempts. Try again in a minute.', 429)
+      if (login) {
+        const email = String(body.email || '').trim().toLowerCase().slice(0, 255)
+        check(env.allow('login:' + peer + ':' + email, 8), 'Too many login attempts. Try again in a minute.', 429)
+      }
       return await auth(db, env, path, body)
+    }
     const token = request.headers.get('Authorization')?.match(/^Bearer (.+)$/i)?.[1]
     const key = token ? await digest(token) : null
     const user = key
@@ -240,6 +315,9 @@ export async function api(request, env, defer) {
       check(user.role === 'admin', 'Admin only.', 403)
       return json({ ball: await tick(env, defer, true) })
     }
+    if (post && route === 'ask')
+      check(env.allow(user ? 'ask:user:' + user.id : 'ask:peer:' + peer, 20),
+        'Too many questions. Try again in a minute.', 429)
     const b = await tick(env, defer)
     if (!post) {
       if (path === '/api/matches')
@@ -260,7 +338,7 @@ export async function api(request, env, defer) {
           ],
         })
       if (route === 'balls')
-        return json({ balls: await after(db, ordinal(url.searchParams.get('since'))) })
+        return ballResponse(db, ordinal(url.searchParams.get('since')), tip(db))
       if (route === 'chat')
         return json({ messages: await messages(db, ordinal(url.searchParams.get('since'))) })
       if (route === 'leaderboard') return json({ leaderboard: await ranks(db) })
@@ -274,12 +352,21 @@ export async function api(request, env, defer) {
         })
       if (route === 'sync') {
         const since = ordinal(url.searchParams.get('since'))
-        const [balls, chat, reports] = await Promise.all([
-          since ? after(db, since) : history(db, b.game),
-          messages(db, ordinal(url.searchParams.get('chat'))),
+        const epoch = url.searchParams.get('epoch')
+        const cursor = ordinal(url.searchParams.get('cursor'))
+        const reset = Math.max(since, cursor) > b.seq || !!(epoch && epoch !== env.epoch)
+        const [chat, reports] = await Promise.all([
+          messages(db, reset ? 0 : ordinal(url.searchParams.get('chat'))),
           list(db, 'SELECT * FROM reports WHERE game=?', b.game),
         ])
-        return json({ balls, chat, reports, now: Date.now(), model: hasModel(env) })
+        // A fresh snapshot starts just before the first delivery of this game.
+        // A reconnect can span many games, so stream the same pages as /balls.
+        const from = !since || reset
+          ? db.raw.prepare('SELECT min(seq) AS first FROM deliveries WHERE game=?').get(b.game).first - 1
+          : since
+        return ballResponse(db, from, b.seq, {
+          chat, reports, reset, epoch: env.epoch, seq: b.seq, now: Date.now(), model: hasModel(env),
+        })
       }
     }
     if (post && route === 'predictions') {
@@ -307,21 +394,33 @@ export async function api(request, env, defer) {
     if (post && route === 'chat') {
       const msg = typeof body.text === 'string' ? body.text.trim() : ''
       check(msg && msg.length <= 280, 'Use 1–280 characters.')
-      check(!(await abuse(env, msg)), 'Keep it friendly. Please rephrase that message.', 422)
-      const now = Date.now()
-      const res = await sql(
-        db,
-        'INSERT INTO chat(uid,message,at) SELECT ?,?,? WHERE (SELECT count(*) FROM chat WHERE uid=? AND at>?)<5',
-        user.id,
-        msg,
-        now,
-        user.id,
-        now - 10000,
-      ).run()
-      check(res.meta.changes, 'Five messages in ten seconds. Take a short break.', 429)
-      return json({
-        message: { id: res.meta.last_row_id, name: user.name, uid: user.id, text: msg, at: now },
-      })
+      const warning = 'Five messages in ten seconds. Take a short break.'
+      // Reserve in-flight slots synchronously. Keep the conditional INSERT as
+      // the final authority even if other writers commit during moderation.
+      const pending = env.moderating
+      const active = pending.get(user.id) || 0
+      const recent = db.raw.prepare('SELECT count(*) AS n FROM chat WHERE uid=? AND at>?')
+        .get(user.id, Date.now() - 10000).n
+      check(active + recent < 5, warning, 429)
+      check(env.allow('chat:' + user.id, 40), 'Too many chat attempts. Please pause.', 429)
+      pending.set(user.id, active + 1)
+      try {
+        check(!(await abuse(env, msg)), 'Keep it friendly. Please rephrase that message.', 422)
+        const now = Date.now()
+        const res = await sql(
+          db,
+          'INSERT INTO chat(uid,message,at) SELECT ?,?,? WHERE (SELECT count(*) FROM chat WHERE uid=? AND at>?)<5',
+          user.id, msg, now, user.id, now - 10000,
+        ).run()
+        check(res.meta.changes, warning, 429)
+        return json({
+          message: { id: res.meta.last_row_id, name: user.name, uid: user.id, text: msg, at: now },
+        })
+      } finally {
+        const left = pending.get(user.id) - 1
+        if (left) pending.set(user.id, left)
+        else pending.delete(user.id)
+      }
     }
     if (post && route === 'ask') {
       const q = body.question

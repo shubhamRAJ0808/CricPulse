@@ -1,12 +1,22 @@
 import { DatabaseSync } from 'node:sqlite'
 import { readFileSync } from 'node:fs'
 // A small adapter keeps the match service identical on D1 and Node SQLite.
-export function database(filename) {
+export function database(filename, synchronous = 'FULL') {
+  if (synchronous !== 'FULL' && synchronous !== 'NORMAL')
+    throw new Error('SQLITE_SYNCHRONOUS must be FULL or NORMAL')
   const raw = new DatabaseSync(filename)
-  raw.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000')
+  raw.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=' + synchronous)
+  if (filename !== ':memory:' && raw.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') {
+    raw.close()
+    throw new Error('Persistent SQLite requires WAL')
+  }
   if (!raw.prepare("SELECT name FROM sqlite_master WHERE name='deliveries'").get()) {
     raw.exec('BEGIN;' + readFileSync(new URL('./schema.sql', import.meta.url), 'utf8') + ';COMMIT;')
   }
+  if (!raw.prepare('PRAGMA table_info(reports)').all().some(col => col.name === 'source'))
+    raw.exec("ALTER TABLE reports ADD COLUMN source TEXT")
+  // Idempotent on both new installations and databases from Phase 1.
+  raw.exec(readFileSync(new URL('./ai.sql', import.meta.url), 'utf8'))
   return {
     raw,
     prepare(query) {
@@ -30,13 +40,23 @@ export function database(filename) {
       }
     },
     batch(commands) {
+      const start = performance.now()
       raw.exec('BEGIN IMMEDIATE')
+      const begun = performance.now()
       try {
-        const result = commands.map((cmd) => cmd.run())
+        const statementMs = []
+        const result = commands.map(cmd => {
+          const before = performance.now()
+          const value = cmd.run()
+          statementMs.push(performance.now() - before)
+          return value
+        })
+        const committing = performance.now()
         raw.exec('COMMIT')
+        result.sqlite = { beginMs: begun - start, statementMs, commitMs: performance.now() - committing }
         return result
       } catch (e) {
-        raw.exec('ROLLBACK')
+        if (raw.isTransaction) raw.exec('ROLLBACK')
         throw e
       }
     },

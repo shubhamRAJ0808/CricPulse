@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useId, useEffect, useRef, useState } from 'react'
 import {
   Send,
   LockKeyhole,
@@ -100,7 +100,7 @@ export function Prediction({ b, user, show, offset, picks, refresh, toast, onlin
         ))}
       </div>
       {saved ? (
-        <div className="saved">
+        <div className="saved" role="status">
           <CheckCircle2 />
           Prediction saved · {saved.bucket} runs
         </div>
@@ -126,6 +126,7 @@ export function Prediction({ b, user, show, offset, picks, refresh, toast, onlin
   )
 }
 export function Chat({ user, show, chat, setChat, balls, online }) {
+  const chatError = useId()
   const [draft, set] = useState(''),
     [sending, wait] = useState(false),
     [error, fail] = useState('')
@@ -163,7 +164,7 @@ export function Chat({ user, show, chat, setChat, balls, online }) {
           {online ? 'Live' : 'Offline'}
         </span>
       </div>
-      <div ref={box} className="messages" role="log">
+      <div ref={box} className="messages" role="log" aria-label="Fan chat messages" aria-live="polite" aria-relevant="additions">
         {!chat.length && (
           <>
             <div className="message">
@@ -203,13 +204,15 @@ export function Chat({ user, show, chat, setChat, balls, online }) {
           onChange={(e) => set(e.target.value)}
           placeholder={user ? 'Say something…' : 'Join the conversation…'}
           aria-label="Chat message"
+          aria-invalid={!!error}
+          aria-describedby={error ? chatError : undefined}
         />
         <button aria-label="Send message" disabled={!online || sending}>
           <Send />
         </button>
       </form>
       {error && (
-        <p className="error" role="alert">
+        <p id={chatError} className="error" role="alert">
           {error}
         </p>
       )}
@@ -306,7 +309,7 @@ export function Leaderboard({ b, user }) {
       </div>
       <p className="sub">All demo matches · Updated after each over</p>
       {error ? (
-        <p className="error">{error}</p>
+        <p role="alert" className="error">{error}</p>
       ) : !data ? (
         <p>Loading rankings…</p>
       ) : data.length ? (
@@ -405,7 +408,7 @@ export function Analyst({ model }) {
         <Sparkles />
         {model ? 'AI with verified match stats' : 'Scorecard answers · Local mode'}
       </div>
-      <div className="conversation" ref={box}>
+      <div className="conversation" ref={box} role="log" aria-label="Ask Pulse answers" aria-live="polite">
         {!messages.length && <p>What would you like to know about this match?</p>}
         {messages.map((m, i) => (
           <div key={i}>
@@ -439,6 +442,7 @@ export function Analyst({ model }) {
           placeholder={listening ? 'Listening…' : 'Ask about this match…'}
           value={q}
           aria-label="Ask Pulse"
+          aria-describedby={error ? 'ask-error' : undefined}
           onChange={(e) => set(e.target.value)}
         />
         <button
@@ -446,6 +450,7 @@ export function Analyst({ model }) {
           type="button"
           onClick={voice}
           aria-label="Ask with voice"
+          aria-pressed={listening}
         >
           <Mic />
         </button>
@@ -454,7 +459,7 @@ export function Analyst({ model }) {
         </button>
       </form>
       {error && (
-        <p role="alert" className="error">
+        <p id="ask-error" role="alert" className="error">
           {error}
         </p>
       )}

@@ -121,7 +121,8 @@ export function Hero({ balls, status, show, toast }) {
           <span className="versus">VS</span>
           {side(1, first)}
         </div>
-        <div className="summary" role="status">
+        <div className="summary" role="status" aria-live="polite" aria-atomic="true">
+          <span className="srOnly">Delivery {b.seq}. {b.innings === 1 ? 'Australia' : 'India'} {b.score} runs for {b.wickets} wickets after {b.overs} overs. </span>
           {headline(b)}
         </div>
         <div className="rates">
@@ -188,6 +189,11 @@ export function Replay({ v, balls }) {
         </b>
       </div>
       <p>{b.commentary}</p>
+      <small>
+        {b.commentarySource === 'live_ai' ? 'Generated for this delivery'
+          : b.commentarySource === 'cached_ai_template' ? 'AI-assisted template'
+            : b.generated ? 'AI commentary' : 'Local commentary'}
+      </small>
       {index >= 0 && (
         <>
           <label>
@@ -195,6 +201,8 @@ export function Replay({ v, balls }) {
           </label>
           <input
             type="range"
+            aria-label="Replay delivery"
+            aria-valuetext={`Delivery ${index + 1} of ${balls.length}`}
             min={0}
             max={balls.length - 1}
             value={index}
@@ -449,6 +457,7 @@ function Insights({ balls, report }) {
         ))}
       </div>
       <h3>{last.ended ? 'Innings highlights' : 'Story so far'}</h3>
+      {report?.source === 'live_ai' && <small>AI-selected highlights from the scorecard</small>}
       {(report ? JSON.parse(report.summary) : highlights(balls)).map((x) => (
         <div className="row insight" key={x}>
           <Activity />
@@ -482,7 +491,7 @@ export function MatchBody({ balls, show, reports }) {
             {l}
           </button>
         ))}
-        <button className="ask" onClick={() => show('Ask Pulse')}>
+        <button className="ask" onClick={e => show('Ask Pulse', undefined, e.currentTarget)}>
           <Sparkles />
           Ask Pulse
         </button>
@@ -501,7 +510,7 @@ export function MatchBody({ balls, show, reports }) {
       ) : tab === 'Scorecard' ? (
         <Scorecard balls={current} show={show} />
       ) : (
-        <Insights key={n} balls={current} report={reports.find((x) => x.innings === n)} />
+        <Insights key={n} balls={current} report={reports.find((x) => x.game === b.game && x.innings === n)} />
       )}
     </section>
   )

@@ -1,7 +1,9 @@
+import { generateComment } from '../game/commentary.mjs'
+import { database } from '../sqlite.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { stats, simulate, points, overs, nextPick } from '../game/cricket.mjs'
-import { answer, abuse, ballComment } from '../game/analyst.mjs'
+import { answer, abuse } from '../game/analyst.mjs'
 test('only legal balls count, extras, strike and free hit survive a wide', () => {
   let b = simulate(null, 0, () => 0.035)
   assert.equal(b.wickets, 1)
@@ -83,7 +85,10 @@ test('match-only answers, moderation, guard against invented numbers', async () 
   try {
     global.fetch = async () =>
       Response.json({ choices: [{ message: { content: 'Six! A 917 run partnership.' } }] })
-    assert.equal(await ballComment({ LLM_LOCAL: true }, b), b.commentary)
+    const DB = database(':memory:')
+    await generateComment({ LLM_LOCAL: true, DB }, b)
+    assert.equal(DB.raw.prepare('SELECT count(*) n FROM ai_templates').get().n, 0)
+    DB.raw.close()
   } finally {
     global.fetch = old
   }
