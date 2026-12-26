@@ -131,7 +131,10 @@ Australia bats first. India needs one more than Australia's score. Wides and no-
 1. `nextPick` opens the following over, or over 1 of the next innings or game during over 20 or after an innings ends. The first delivery locks the over, including an extra.
 2. A conditional insert checks that the latest sequence still matches the validated snapshot. The composite primary key permits one pick per fan and over. A duplicate or moved tip returns 409.
 3. The delivery batch and settlement share a transaction. At over or innings end, pending picks receive the actual over runs including extras. For ranges `0-5`, `6-10`, `11+`, an exact choice earns 10, an adjacent choice 3 and the opposite extreme 0.
-4. If the innings ends mid-over, the service deletes later pending picks for that innings. The cleanup condition skips finishes on the sixth legal ball, so an unreachable pick can remain pending in that edge case. Rankings exclude null points and aggregate across games, sorting by points and hits descending, then fewer attempts and name ascending.
+4. When either innings ends, including on the sixth legal ball, the same transaction cancels pending picks for later overs in that game and innings. Cancellation removes the pick from history, so it adds **zero points and zero attempts**. A played over worth zero points still counts as an attempt. Picks for the next innings or game remain valid.
+5. Settlement only touches pending rows. Repeating it leaves completed scores unchanged. On database open, SQLite checks games with pending picks against recorded innings finishes and removes any stranded picks from older versions. See the [settlement regression tests](tests/settlement.test.mjs).
+
+Rankings exclude pending picks and aggregate across games, sorting by points and hits descending, then fewer attempts and name ascending.
 
 ## WebSocket lifecycle, replay and reconnect
 

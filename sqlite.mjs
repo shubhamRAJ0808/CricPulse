@@ -17,6 +17,21 @@ export function database(filename, synchronous = 'FULL') {
     raw.exec("ALTER TABLE reports ADD COLUMN source TEXT")
   // Idempotent on both new installations and databases from Phase 1.
   raw.exec(readFileSync(new URL('./ai.sql', import.meta.url), 'utf8'))
+  // Older versions left next-over picks pending when an innings ended on ball six.
+  // Check only games with pending picks and read each finish once, across all fans.
+  raw.exec(`
+    WITH finishes AS MATERIALIZED (
+      SELECT game, json_extract(data, '$.innings') AS innings, json_extract(data, '$.over') AS last_over
+      FROM deliveries
+      WHERE game IN (SELECT DISTINCT game FROM picks WHERE points IS NULL)
+        AND json_extract(data, '$.ended') = 1
+    )
+    DELETE FROM picks
+    WHERE points IS NULL AND EXISTS (
+      SELECT 1 FROM finishes f
+      WHERE f.game = picks.game AND f.innings = picks.innings AND f.last_over < picks.over
+    )
+  `)
   return {
     raw,
     prepare(query) {

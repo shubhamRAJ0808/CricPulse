@@ -224,7 +224,8 @@ export async function tick(env, defer, force = false) {
           b.over,
         ),
       )
-      if (b.ended && !b.endOver)
+      // The innings can end on ball six while a pick for the next over is open.
+      if (b.ended)
         ops.push(
           sql(
             db,
