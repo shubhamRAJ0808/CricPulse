@@ -41,6 +41,7 @@ id_ed25519*
 id_ecdsa*
 id_dsa*
 !env.example
+!/.env.example
 
 # Local state and logs
 *.sqlite*
